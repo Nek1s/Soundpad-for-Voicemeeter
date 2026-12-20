@@ -11,6 +11,8 @@ inline constexpr auto settingsKey = L"Software\\VM Soundpad";
 std::filesystem::path ExecutablePath();
 std::optional<DWORD> ReadClipSetting(const std::filesystem::path& path, bool extra, const wchar_t* name);
 bool SaveClipSetting(const std::filesystem::path& path, bool extra, const wchar_t* name, DWORD value);
+std::wstring ReadClipCategory(const std::filesystem::path& path, bool extra);
+bool SaveClipCategory(const std::filesystem::path& path, bool extra, const std::wstring& category);
 std::optional<DWORD> ReadSetting(const wchar_t* key, const wchar_t* name);
 bool SaveSetting(const wchar_t* key, const wchar_t* name, DWORD value);
 bool AutoStartEnabled();

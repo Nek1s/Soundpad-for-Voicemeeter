@@ -231,6 +231,7 @@ struct Voice {
     std::unique_ptr<WaveReader> reader;
     ClipVolume volume;
     std::filesystem::path path;
+    uint64_t sequence;
     uint64_t frame = 0;
 
     uint64_t Remaining() const { return (clip ? clip->Frames() : reader->Frames()) - frame; }
@@ -302,7 +303,7 @@ public:
         return hr;
     }
 
-    HRESULT Fill(std::vector<Voice>& voices, bool& readFailed) {
+    HRESULT Fill(std::vector<Voice>& voices, bool& readFailed, uint64_t& elapsed) {
         UINT32 padding = 0;
         auto hr = client->GetCurrentPadding(&padding);
         if (FAILED(hr)) return hr;
@@ -311,6 +312,8 @@ public:
             return S_OK;
         }
 
+        const auto submitted = voices.back().frame;
+        elapsed = submitted > padding ? (submitted - padding) / sampleRate : 0;
         uint64_t remaining = 0;
         for (const auto& voice : voices) {
             remaining = std::max(remaining, voice.Remaining());
@@ -495,6 +498,19 @@ Playing Player::State(bool preview) {
     return playing_[preview ? 1 : 0];
 }
 
+std::array<std::optional<uint64_t>, 2> Player::Positions() {
+    std::lock_guard lock(mutex_);
+    std::array<std::optional<uint64_t>, 2> result{};
+    for (size_t lane = 0; lane < playing_.size(); ++lane) {
+        if (playing_[lane].count) result[lane] = playing_[lane].elapsed;
+    }
+    return result;
+}
+
+void Player::ShowPositions(bool visible) {
+    showPositions_.store(visible, std::memory_order_relaxed);
+}
+
 void Player::Report(unsigned error, bool preview) {
     PostMessageW(window_, audioErrorMessage, error, preview);
 }
@@ -507,7 +523,8 @@ void Player::Run() {
             std::wstring device;
             std::vector<Voice> voices;
             HANDLE ready = nullptr;
-            const void* reportedClip = nullptr;
+            uint64_t reportedVoice = 0;
+            uint64_t reportedSeconds = 0;
             size_t reportedCount = 0;
 
             void Stop() {
@@ -521,6 +538,7 @@ void Player::Run() {
         channels[1].ready = previewReady_;
         std::array<CachedClip, 2> cache{};
         size_t nextCache = 0;
+        uint64_t nextVoice = 0;
 
         for (;;) {
             HANDLE events[3]{command_};
@@ -605,7 +623,7 @@ void Player::Run() {
                         }
                     }
                     if (channel.voices.size() == maxVoices) channel.voices.erase(channel.voices.begin());
-                    channel.voices.push_back({std::move(clip), std::move(reader), request.volume, request.path});
+                    channel.voices.push_back({std::move(clip), std::move(reader), request.volume, request.path, ++nextVoice});
                 }
             } else if (event >= WAIT_OBJECT_0 + count) {
                 Report(static_cast<unsigned>(HRESULT_FROM_WIN32(GetLastError())));
@@ -618,21 +636,26 @@ void Player::Run() {
                 if (!channel.voices.empty() || !channel.stream.started) {
                     const auto total = channel.voices.size();
                     const auto* latest = total ? &channel.voices.back() : nullptr;
-                    const auto identity = latest ? latest->volume.get() : nullptr;
-                    if (channel.reportedCount != total || channel.reportedClip != identity) {
-                        Playing state = latest ? Playing{latest->volume, latest->path, total} : Playing{};
+                    const auto identity = latest ? latest->sequence : 0;
+                    if (channel.reportedCount != total || channel.reportedVoice != identity) {
+                        if (channel.reportedVoice != identity) {
+                            channel.reportedSeconds = latest ? latest->frame / sampleRate : 0;
+                        }
+                        Playing state = latest
+                            ? Playing{latest->volume, latest->path, total, channel.reportedSeconds} : Playing{};
                         {
                             std::lock_guard lock(mutex_);
                             playing_[lane] = std::move(state);
                         }
                         channel.reportedCount = total;
-                        channel.reportedClip = identity;
+                        channel.reportedVoice = identity;
                         PostMessageW(window_, playbackChangedMessage, lane, 0);
                     }
                 }
                 if (!channel.stream.client || (event != WAIT_OBJECT_0 && active[event - WAIT_OBJECT_0] != &channel)) continue;
                 bool readFailed = false;
-                auto hr = channel.stream.Fill(channel.voices, readFailed);
+                auto elapsed = channel.reportedSeconds;
+                auto hr = channel.stream.Fill(channel.voices, readFailed, elapsed);
                 if (readFailed) Report(0, lane == 1);
                 if (SUCCEEDED(hr) && channel.stream.client && !channel.stream.started) {
                     hr = channel.stream.client->Start();
@@ -648,8 +671,18 @@ void Player::Run() {
                         playing_[lane] = {};
                     }
                     channel.reportedCount = 0;
-                    channel.reportedClip = nullptr;
+                    channel.reportedVoice = 0;
+                    channel.reportedSeconds = 0;
                     PostMessageW(window_, playbackChangedMessage, lane, 0);
+                } else if (elapsed != channel.reportedSeconds) {
+                    channel.reportedSeconds = elapsed;
+                    {
+                        std::lock_guard lock(mutex_);
+                        playing_[lane].elapsed = elapsed;
+                    }
+                    if (showPositions_.load(std::memory_order_relaxed)) {
+                        PostMessageW(window_, playbackProgressMessage, lane, 0);
+                    }
                 }
             }
         }

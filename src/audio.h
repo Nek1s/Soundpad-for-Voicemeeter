@@ -25,6 +25,7 @@ std::vector<Output> VoicemeeterOutputs(std::vector<Output>* localOutputs);
 
 inline constexpr UINT audioErrorMessage = WM_APP + 1;
 inline constexpr UINT playbackChangedMessage = WM_APP + 8;
+inline constexpr UINT playbackProgressMessage = WM_APP + 10;
 inline constexpr unsigned maxClipVolume = 400;
 using ClipVolume = std::shared_ptr<std::atomic<unsigned>>;
 
@@ -37,6 +38,7 @@ struct Playing {
     ClipVolume volume;
     std::filesystem::path path;
     size_t count = 0;
+    uint64_t elapsed = 0;
 };
 
 class Player {
@@ -48,6 +50,8 @@ public:
     void Stop();
     void StopPreview();
     Playing State(bool preview);
+    std::array<std::optional<uint64_t>, 2> Positions();
+    void ShowPositions(bool visible);
 
 private:
     struct Request {
@@ -70,6 +74,7 @@ private:
     bool stop_ = false;
     bool stopPreview_ = false;
     std::array<Playing, 2> playing_{};
+    std::atomic<bool> showPositions_{false};
     std::deque<Request> requests_;
     std::thread thread_;
 };

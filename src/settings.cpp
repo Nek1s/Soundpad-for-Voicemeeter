@@ -4,6 +4,7 @@
 #include <shlobj.h>
 #include <wrl/client.h>
 #include <cwchar>
+#include <variant>
 
 using Microsoft::WRL::ComPtr;
 
@@ -19,6 +20,28 @@ std::wstring ProfileKey(const std::wstring& profile) {
 std::wstring ClipSettingsKey(const std::filesystem::path& path, bool extra, const wchar_t* name) {
     if (extra) return std::wstring(settingsKey) + L"\\ExternalClips\\" + name;
     return std::wstring(settingsKey) + L"\\Clips\\" + path.filename().wstring();
+}
+
+bool DeleteSetting(const wchar_t* key, const wchar_t* name) {
+    const auto result = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, name);
+    return result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND;
+}
+
+std::wstring ReadString(const wchar_t* key, const wchar_t* name) {
+    DWORD size = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_SZ,
+                     nullptr, nullptr, &size) != ERROR_SUCCESS || size < sizeof(wchar_t) ||
+        size > 32768 * sizeof(wchar_t)) return {};
+    std::wstring value(size / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_SZ,
+                     nullptr, value.data(), &size) != ERROR_SUCCESS) return {};
+    value.resize(std::wcslen(value.c_str()));
+    return value;
+}
+
+bool SaveString(const wchar_t* key, const wchar_t* name, const std::wstring& value) {
+    return RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_SZ, value.c_str(),
+                           static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
 }
 }
 
@@ -40,6 +63,17 @@ bool SaveClipSetting(const std::filesystem::path& path, bool extra, const wchar_
     return SaveSetting(key.c_str(), extra ? path.c_str() : name, value);
 }
 
+std::wstring ReadClipCategory(const std::filesystem::path& path, bool extra) {
+    const auto key = ClipSettingsKey(path, extra, L"Category");
+    return ReadString(key.c_str(), extra ? path.c_str() : L"Category");
+}
+
+bool SaveClipCategory(const std::filesystem::path& path, bool extra, const std::wstring& category) {
+    const auto key = ClipSettingsKey(path, extra, L"Category");
+    const auto* name = extra ? path.c_str() : L"Category";
+    return category.empty() ? DeleteSetting(key.c_str(), name) : SaveString(key.c_str(), name, category);
+}
+
 std::optional<DWORD> ReadSetting(const wchar_t* key, const wchar_t* name) {
     DWORD value = 0;
     DWORD size = sizeof(value);
@@ -59,10 +93,7 @@ bool AutoStartEnabled() {
 }
 
 bool SetAutoStart(bool enabled) {
-    if (!enabled) {
-        const auto error = RegDeleteKeyValueW(HKEY_CURRENT_USER, runKey, runName);
-        return error == ERROR_SUCCESS || error == ERROR_FILE_NOT_FOUND;
-    }
+    if (!enabled) return DeleteSetting(runKey, runName);
     const auto executable = ExecutablePath();
     if (executable.empty()) return false;
     const std::wstring command = L"\"" + executable.wstring() + L"\" --tray";
@@ -76,20 +107,11 @@ void RemoveLegacyShortcutStartup() {
 }
 
 std::wstring ReadTextSetting(const wchar_t* name) {
-    DWORD size = 0;
-    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, name, RRF_RT_REG_SZ,
-                     nullptr, nullptr, &size) != ERROR_SUCCESS || size < sizeof(wchar_t) ||
-        size > 32768 * sizeof(wchar_t)) return {};
-    std::wstring value(size / sizeof(wchar_t), L'\0');
-    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, name, RRF_RT_REG_SZ,
-                     nullptr, value.data(), &size) != ERROR_SUCCESS) return {};
-    value.resize(std::wcslen(value.c_str()));
-    return value;
+    return ReadString(settingsKey, name);
 }
 
 bool SaveTextSetting(const wchar_t* name, const std::wstring& value) {
-    return RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, name, REG_SZ, value.c_str(),
-                           static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+    return SaveString(settingsKey, name, value);
 }
 
 std::filesystem::path LibraryFolder() {
@@ -149,32 +171,47 @@ bool RenameClipFile(const std::filesystem::path& from, const std::filesystem::pa
     std::error_code error;
     if (std::filesystem::exists(to, error) || error) return false;
 
+    using Value = std::variant<std::monostate, DWORD, std::wstring>;
     struct Location {
         std::wstring key;
         std::wstring name;
 
-        bool Store(std::optional<DWORD> value) const {
-            if (value) return SaveSetting(key.c_str(), name.c_str(), *value);
-            const auto status = RegDeleteKeyValueW(HKEY_CURRENT_USER, key.c_str(), name.c_str());
-            return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND;
+        Value Read(bool text) const {
+            if (text) {
+                auto value = ReadString(key.c_str(), name.c_str());
+                if (!value.empty()) return value;
+            } else if (auto value = ReadSetting(key.c_str(), name.c_str())) {
+                return *value;
+            }
+            return {};
+        }
+
+        bool Store(const Value& value) const {
+            if (const auto* number = std::get_if<DWORD>(&value)) return SaveSetting(key.c_str(), name.c_str(), *number);
+            if (const auto* text = std::get_if<std::wstring>(&value)) return SaveString(key.c_str(), name.c_str(), *text);
+            return DeleteSetting(key.c_str(), name.c_str());
         }
     };
     struct SettingMove {
         Location from;
         Location to;
-        std::optional<DWORD> value;
-        std::optional<DWORD> previous;
+        Value value;
+        Value previous;
     };
     std::vector<SettingMove> settings;
-    const auto remember = [&](Location old, Location replacement) {
-        const auto value = ReadSetting(old.key.c_str(), old.name.c_str());
-        const auto previous = ReadSetting(replacement.key.c_str(), replacement.name.c_str());
-        if (value || previous) settings.push_back({std::move(old), std::move(replacement), value, previous});
+    const auto remember = [&](Location old, Location replacement, bool text = false) {
+        auto value = old.Read(text);
+        auto previous = replacement.Read(text);
+        if (value.index() || previous.index()) {
+            settings.push_back({std::move(old), std::move(replacement), std::move(value), std::move(previous)});
+        }
     };
     for (const auto name : {L"Volume", L"Favorite", L"Hotkey"}) {
         remember({ClipSettingsKey(from, extra, name), extra ? from.native() : name},
                  {ClipSettingsKey(to, extra, name), extra ? to.native() : name});
     }
+    remember({ClipSettingsKey(from, extra, L"Category"), extra ? from.native() : L"Category"},
+             {ClipSettingsKey(to, extra, L"Category"), extra ? to.native() : L"Category"}, true);
     for (const auto& profile : HotkeyProfiles()) {
         const auto key = ProfileKey(profile) + L"\\Clips";
         remember({key, from.native()}, {key, to.native()});
@@ -187,7 +224,7 @@ bool RenameClipFile(const std::filesystem::path& from, const std::filesystem::pa
     }
     if (saved == settings.size() && MoveFileExW(from.c_str(), to.c_str(), 0)) {
         for (const auto& setting : settings) {
-            if (setting.value) setting.from.Store(std::nullopt);
+            if (setting.value.index()) setting.from.Store({});
         }
         return true;
     }

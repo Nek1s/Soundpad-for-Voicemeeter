@@ -54,6 +54,8 @@ constexpr Caption emptyHotkeySelection{L"Выберите клип в библи
 constexpr Caption addMixerShortcut{L"Добавить кнопку Soundpad в Voicemeeter", L"Add Soundpad button to Voicemeeter"};
 constexpr Caption importProgress{L"Импорт звуков…", L"Importing sounds…"};
 constexpr Caption normalizationProgress{L"Анализ громкости выбранного WAV…", L"Analyzing clip volume…"};
+constexpr Caption allCategories{L"Все категории", L"All categories"};
+constexpr Caption noCategory{L"Без категории", L"No category"};
 constexpr auto languageSetting = L"InterfaceLanguage";
 
 struct Placement {
@@ -70,7 +72,8 @@ enum Control : int {
     searchClips, filterFavorites, favoriteClip, normalizeClip, repeatAction, chooseFolder,
     profilePicker = 37, newProfile, previewClip, previewPicker, editSelectedHotkey, profileNameInput,
     routeA2, routeA3, routeA4, routeA5, routeB2, routeB3, openFolder,
-    resetVolume, renameClip, revealClip, contextFavorite, languagePicker
+    resetVolume, renameClip, revealClip, contextFavorite, languagePicker,
+    categoryFilterPicker, categoryInput, saveCategory
 };
 
 struct Bus {
@@ -96,10 +99,15 @@ struct Sound {
     std::wstring name;
     ClipVolume volume;
     uint64_t duration;
+    std::wstring category;
     Binding binding;
     bool extra = false;
     bool favorite = false;
 };
+
+int CompareCategories(const std::wstring& first, const std::wstring& second) {
+    return CompareStringOrdinal(first.c_str(), -1, second.c_str(), -1, TRUE);
+}
 
 UINT HotkeyModifiers(WORD chord) {
     UINT modifiers = 0;
@@ -179,7 +187,7 @@ public:
 
         pageControls_ = &libraryControls_;
         Add(L"BUTTON", {L"Библиотека", L"Library"}, BS_GROUPBOX, 16, 57, 518, 464, 0, growWide | growTall);
-        Add(L"BUTTON", {L"Выбранный звук", L"Selected sound"}, BS_GROUPBOX, 548, 57, 374, 273, 0, moveRight);
+        Add(L"BUTTON", {L"Выбранный звук", L"Selected sound"}, BS_GROUPBOX, 548, 57, 374, 279, 0, moveRight);
         Label({L"Поиск · Ctrl+F", L"Search · Ctrl+F"}, 28, 78, 204, 19);
         search_ = Add(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
                       28, 99, 346, 25, searchClips, growWide);
@@ -189,8 +197,11 @@ public:
         favoritesOnly_ = Button({L"Избранные", L"Favorites"}, 28, 130, 128, filterFavorites, BS_AUTOCHECKBOX);
         Button({L"Открыть папку", L"Open folder"}, 272, 130, 132, openFolder, BS_PUSHBUTTON, moveRight);
         Button({L"Обновить", L"Refresh"}, 412, 130, 110, refresh, BS_PUSHBUTTON, moveRight);
+        Label({L"Категория", L"Category"}, 28, 165, 84, 21);
+        categoryFilterPicker_ = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL,
+                                    116, 162, 406, 215, categoryFilterPicker, growWide);
         list_ = Add(WC_LISTVIEWW, L"", WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_NOSORTHEADER |
-                    LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_EDITLABELS, 28, 163, 494, 345,
+                    LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_EDITLABELS, 28, 199, 494, 309,
                     clipList, growWide | growTall);
         ListView_SetExtendedListViewStyle(list_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
         for (int i = 0; i < int(std::size(clipColumns)); ++i) {
@@ -205,8 +216,10 @@ public:
         previewButton_ = Button(previewCaption, 740, 110, 168, previewClip, BS_PUSHBUTTON, moveRight);
         stopButton_ = Button(stopCaption, 562, 145, 168, stop, BS_PUSHBUTTON, moveRight);
         editHotkey_ = Button({L"Настроить хоткей", L"Set hotkey"}, 740, 145, 168, editSelectedHotkey, BS_PUSHBUTTON, moveRight);
-        nowPlaying_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 562, 180, 346, 21, 0, moveRight);
-        nowPreview_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 562, 201, 346, 21, 0, moveRight);
+        nowPlaying_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 562, 180, 268, 21, 0, moveRight);
+        nowPreview_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 562, 201, 268, 21, 0, moveRight);
+        positionLabels_[0] = Add(L"STATIC", L"", SS_RIGHT, 832, 180, 76, 21, 0, moveRight);
+        positionLabels_[1] = Add(L"STATIC", L"", SS_RIGHT, 832, 201, 76, 21, 0, moveRight);
         Label({L"Громкость", L"Volume"}, 562, 234, 102, 22, moveRight);
         volumeValue_ = Label(L"", 674, 234, 49, 22, moveRight);
         resetButton_ = Button({L"Сброс", L"Reset"}, 853, 228, 55, resetVolume, BS_PUSHBUTTON, moveRight);
@@ -215,8 +228,17 @@ public:
         SendMessageW(volume_, TBM_SETRANGE, FALSE, MAKELPARAM(0, maxClipVolume));
         SendMessageW(volume_, TBM_SETTICFREQ, 100, 0);
         SendMessageW(volume_, TBM_SETPAGESIZE, 0, 10);
-        favorite_ = Button({L"В избранном", L"Favorite"}, 562, 277, 168, favoriteClip, BS_AUTOCHECKBOX, moveRight);
-        normalize_ = Button({L"Выровнять", L"Normalize"}, 740, 277, 168, normalizeClip, BS_PUSHBUTTON, moveRight);
+        favorite_ = Button({L"В избранном", L"Favorite"}, 562, 268, 168, favoriteClip, BS_AUTOCHECKBOX, moveRight);
+        normalize_ = Button({L"Выровнять", L"Normalize"}, 740, 268, 168, normalizeClip, BS_PUSHBUTTON, moveRight);
+        Label({L"Категория", L"Category"}, 562, 305, 83, 21, moveRight);
+        categoryInput_ = Add(L"COMBOBOX", L"", CBS_DROPDOWN | WS_TABSTOP | WS_VSCROLL | CBS_AUTOHSCROLL,
+                             648, 301, 166, 215, categoryInput, moveRight);
+        SendMessageW(categoryInput_, CB_LIMITTEXT, 64, 0);
+        COMBOBOXINFO categoryInfo{};
+        categoryInfo.cbSize = sizeof(categoryInfo);
+        if (GetComboBoxInfo(categoryInput_, &categoryInfo)) categoryEdit_ = categoryInfo.hwndItem;
+        SetCue(categoryEdit_, noCategory);
+        saveCategory_ = Button({L"Сохранить", L"Save"}, 821, 300, 87, saveCategory, BS_PUSHBUTTON, moveRight);
         Add(L"BUTTON", {L"Маршрут Voicemeeter", L"Voicemeeter routing"}, BS_GROUPBOX, 548, 341, 374, 180, 0, moveRight);
         output_ = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
                       562, 363, 346, 170, outputPicker, moveRight);
@@ -267,7 +289,9 @@ public:
         const bool poll = visible && !settingsOpen_;
         if (mixerPolling_ == poll) return;
         mixerPolling_ = poll;
+        player_.ShowPositions(poll);
         if (poll) {
+            SyncPositions();
             SyncMixer(true);
             SetTimer(window_, mixerTimer, 750, nullptr);
         } else {
@@ -404,6 +428,8 @@ public:
             SetDefaultStatus();
         }
         if (id == favoriteClip) ChangeFavorite();
+        if (id == categoryFilterPicker && notification == CBN_SELCHANGE) ChangeCategoryFilter();
+        if (id == saveCategory) SaveCategory();
         if (id == contextFavorite) {
             Button_SetCheck(favorite_, Button_GetCheck(favorite_) == BST_CHECKED ? BST_UNCHECKED : BST_CHECKED);
             ChangeFavorite();
@@ -501,7 +527,7 @@ public:
         if (renamedPath_.empty()) return;
         ReloadClips(std::exchange(renamedPath_, {}));
         SyncPlaying();
-        SetWindowTextW(status_, Text({L"Клип переименован. Громкость, избранное и хоткеи сохранены.", L"Clip renamed. Volume, favorite and hotkeys were kept."}));
+        SetWindowTextW(status_, Text({L"Клип переименован. Его настройки сохранены.", L"Clip renamed. Its settings were kept."}));
     }
 
     void SyncPlaying() {
@@ -518,6 +544,17 @@ public:
         localPlaying_ = local.count != 0;
         SetWindowTextW(previewButton_, Text(localPlaying_ ? Caption{L"Стоп локально", L"Stop preview"} : previewCaption));
         EnableWindow(previewButton_, localPlaying_ || SelectedClip() < clips_.size());
+        if (mixerPolling_) SyncPositions();
+    }
+
+    void SyncPositions() {
+        if (!mixerPolling_) return;
+        const auto positions = player_.Positions();
+        for (size_t lane = 0; lane < positions.size(); ++lane) {
+            if (positions[lane] == shownPositions_[lane]) continue;
+            shownPositions_[lane] = positions[lane];
+            SetWindowTextW(positionLabels_[lane], positions[lane] ? TimeText(*positions[lane]).c_str() : L"");
+        }
     }
 
     void FinishNormalization(unsigned gain) {
@@ -612,6 +649,11 @@ public:
         }
         if (message.wParam == VK_ESCAPE && GetFocus() == search_ && GetWindowTextLengthW(search_)) {
             SetWindowTextW(search_, L"");
+            return true;
+        }
+        if (message.wParam == VK_RETURN && categoryEdit_ && GetFocus() == categoryEdit_ &&
+            !SendMessageW(categoryInput_, CB_GETDROPPEDSTATE, 0, 0)) {
+            SaveCategory();
             return true;
         }
         return false;
@@ -745,12 +787,14 @@ private:
             auto name = path.stem().wstring();
             const bool favorite = ReadClipSetting(path, extra, L"Favorite").value_or(0) != 0;
             const auto duration = WavDuration(path);
+            auto category = ReadClipCategory(path, extra);
             Sound clip{std::move(path), std::move(name), std::move(volume),
-                       duration, {}, extra, favorite};
+                       duration, std::move(category), {}, extra, favorite};
             clips_.push_back(std::move(clip));
         }
         if (migrate && migrated && !error && !folder_.empty()) SaveSetting(settingsKey, L"HotkeysInitialized", 1);
         BindHotkeys();
+        SyncCategories();
         PopulateList(selected);
     }
 
@@ -847,6 +891,7 @@ private:
         for (size_t i = 0; i < clips_.size(); ++i) {
             const auto& clip = clips_[i];
             if (favoritesOnly && !clip.favorite) continue;
+            if (!categoryFilter_.empty() && CompareCategories(clip.category, categoryFilter_) != CSTR_EQUAL) continue;
             if (*query && FindNLSStringEx(LOCALE_NAME_INVARIANT, FIND_FROMSTART | NORM_IGNORECASE,
                                           clip.name.c_str(), -1, query, -1, nullptr, nullptr, nullptr, 0) < 0) continue;
             auto name = SoundName(clip);
@@ -859,7 +904,7 @@ private:
             if (i == preferredClip) selection = row;
             SetCell(row, 1, SoundHotkey(clip));
             SetCell(row, 2, VolumeText(clip));
-            SetCell(row, 3, DurationText(clip.duration));
+            SetCell(row, 3, clip.duration ? TimeText(clip.duration) : L"—");
             visibleClips_.push_back(i);
         }
         if (!visibleClips_.empty()) {
@@ -872,6 +917,77 @@ private:
         }
         updatingList_ = false;
         SyncSelection();
+    }
+
+    void SyncCategoryFilter() {
+        SendMessageW(categoryFilterPicker_, CB_RESETCONTENT, 0, 0);
+        SendMessageW(categoryFilterPicker_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(Text(allCategories)));
+        int selected = 0;
+        for (const auto& category : categories_) {
+            const auto entry = SendMessageW(categoryFilterPicker_, CB_ADDSTRING, 0,
+                                            reinterpret_cast<LPARAM>(category.c_str()));
+            if (entry > 0 && CompareCategories(category, categoryFilter_) == CSTR_EQUAL) {
+                selected = static_cast<int>(entry);
+            }
+        }
+        if (!selected) categoryFilter_.clear();
+        SendMessageW(categoryFilterPicker_, CB_SETCURSEL, selected, 0);
+    }
+
+    void SyncCategories() {
+        categories_.clear();
+        for (const auto& clip : clips_) {
+            if (!clip.category.empty()) categories_.push_back(clip.category);
+        }
+        std::ranges::sort(categories_, [](const auto& a, const auto& b) {
+            return CompareCategories(a, b) == CSTR_LESS_THAN;
+        });
+        categories_.erase(std::unique(categories_.begin(), categories_.end(), [](const auto& a, const auto& b) {
+            return CompareCategories(a, b) == CSTR_EQUAL;
+        }), categories_.end());
+        SyncCategoryFilter();
+        SendMessageW(categoryInput_, CB_RESETCONTENT, 0, 0);
+        for (const auto& category : categories_) {
+            SendMessageW(categoryInput_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(category.c_str()));
+        }
+        categoryRow_ = SIZE_MAX;
+    }
+
+    void ChangeCategoryFilter() {
+        const auto selected = SendMessageW(categoryFilterPicker_, CB_GETCURSEL, 0, 0);
+        if (selected < 0 || static_cast<size_t>(selected) > categories_.size()) return;
+        categoryFilter_ = selected ? categories_[selected - 1] : std::wstring{};
+        PopulateList(SelectedClip());
+        SetDefaultStatus();
+    }
+
+    void SaveCategory() {
+        const auto row = SelectedClip();
+        if (row >= clips_.size()) return;
+        wchar_t input[65]{};
+        GetWindowTextW(categoryInput_, input, static_cast<int>(std::size(input)));
+        std::wstring category(input);
+        const auto first = category.find_first_not_of(L" \t");
+        category = first == std::wstring::npos ? std::wstring{}
+            : category.substr(first, category.find_last_not_of(L" \t") - first + 1);
+        const auto existing = std::ranges::find_if(categories_, [&](const auto& name) {
+            return CompareCategories(name, category) == CSTR_EQUAL;
+        });
+        if (existing != categories_.end()) category = *existing;
+        auto& clip = clips_[row];
+        if (category == clip.category) {
+            SetWindowTextW(categoryInput_, category.c_str());
+            return;
+        }
+        if (!SaveClipCategory(clip.path, clip.extra, category)) {
+            SetWindowTextW(status_, Text({L"Не удалось сохранить категорию.", L"Could not save the category."}));
+            return;
+        }
+        clip.category = std::move(category);
+        SyncCategories();
+        PopulateList(row);
+        SetWindowTextW(status_, clip.category.empty() ? Text({L"Категория снята.", L"Category cleared."})
+                                                     : Text({L"Категория сохранена.", L"Category saved."}));
     }
 
     static int ClipHotkeyId(size_t row) { return firstHotkey + 2 * static_cast<int>(row); }
@@ -899,8 +1015,7 @@ private:
         return std::to_wstring(clip.volume->load(std::memory_order_relaxed)) + L"%";
     }
 
-    static std::wstring DurationText(uint64_t seconds) {
-        if (!seconds) return L"—";
+    static std::wstring TimeText(uint64_t seconds) {
         wchar_t text[32]{};
         const auto hours = static_cast<unsigned long long>(seconds / 3600);
         const auto minutes = static_cast<unsigned>(seconds / 60 % 60);
@@ -1020,6 +1135,12 @@ private:
         EnableWindow(editHotkey_, selected);
         EnableWindow(favorite_, selected);
         EnableWindow(normalize_, selected && !normalizer_.joinable());
+        EnableWindow(categoryInput_, selected);
+        EnableWindow(saveCategory_, selected);
+        if (categoryRow_ != row) {
+            categoryRow_ = row;
+            SetWindowTextW(categoryInput_, selected ? clips_[row].category.c_str() : L"");
+        }
         Button_SetCheck(favorite_, selected && clips_[row].favorite ? BST_CHECKED : BST_UNCHECKED);
         SendMessageW(volume_, TBM_SETPOS, TRUE,
                      selected ? clips_[row].volume->load(std::memory_order_relaxed) : 0);
@@ -1265,6 +1386,8 @@ private:
         }
         SetWindowTextW(GetDlgItem(window_, settingsButton), Text({L"К библиотеке", L"Back to library"}));
         SetCue(search_, searchCue);
+        SetCue(categoryEdit_, noCategory);
+        SyncCategoryFilter();
         for (int i = 0; i < int(std::size(clipColumns)); ++i) {
             LVCOLUMNW column{};
             column.mask = LVCF_TEXT;
@@ -1575,6 +1698,7 @@ private:
     bool localPlaying_ = false;
     bool startingRename_ = false;
     bool updatingList_ = false;
+    size_t categoryRow_ = SIZE_MAX;
     std::filesystem::path renamedPath_;
     RepeatMode repeat_ = RepeatMode::Layer;
     std::jthread normalizer_;
@@ -1586,6 +1710,8 @@ private:
     std::vector<Output> localOutputs_;
     std::vector<Sound> clips_;
     std::vector<size_t> visibleClips_;
+    std::vector<std::wstring> categories_;
+    std::wstring categoryFilter_;
     std::vector<HWND> settingsControls_;
     std::vector<HWND> libraryControls_;
     std::vector<HWND>* pageControls_ = nullptr;
@@ -1598,6 +1724,10 @@ private:
     HWND output_ = nullptr;
     HWND list_ = nullptr;
     HWND search_ = nullptr;
+    HWND categoryFilterPicker_ = nullptr;
+    HWND categoryInput_ = nullptr;
+    HWND categoryEdit_ = nullptr;
+    HWND saveCategory_ = nullptr;
     HWND favoritesOnly_ = nullptr;
     HWND favorite_ = nullptr;
     HWND normalize_ = nullptr;
@@ -1613,6 +1743,8 @@ private:
     HWND resetButton_ = nullptr;
     HWND nowPlaying_ = nullptr;
     HWND nowPreview_ = nullptr;
+    std::array<HWND, 2> positionLabels_{};
+    std::array<std::optional<uint64_t>, 2> shownPositions_{};
     HWND autoStart_ = nullptr;
     HWND hotkeyTarget_ = nullptr;
     HWND hotkeyEdit_ = nullptr;
@@ -1680,6 +1812,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             case trayMessage: app->TrayAction(lparam); return 0;
             case audioErrorMessage: app->AudioError(static_cast<unsigned>(wparam), lparam != 0); return 0;
             case playbackChangedMessage: app->SyncPlaying(); return 0;
+            case playbackProgressMessage: app->SyncPositions(); return 0;
             case normalizationMessage: app->FinishNormalization(static_cast<unsigned>(wparam)); return 0;
             case firstRunMessage: app->FirstRun(); return 0;
             case importMessage: app->FinishImport(); return 0;
