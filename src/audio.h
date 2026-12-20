@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <array>
 #include <atomic>
 #include <deque>
 #include <filesystem>
@@ -21,6 +22,7 @@ struct Output {
 std::vector<Output> VoicemeeterOutputs(std::vector<Output>* localOutputs);
 
 inline constexpr UINT audioErrorMessage = WM_APP + 1;
+inline constexpr UINT playbackChangedMessage = WM_APP + 8;
 inline constexpr unsigned maxClipFileSize = 12 * 1024 * 1024;
 inline constexpr unsigned maxClipSeconds = 30;
 inline constexpr unsigned maxClipVolume = 400;
@@ -30,6 +32,12 @@ std::optional<unsigned> NormalizedVolume(const std::filesystem::path& path);
 
 enum class RepeatMode { Layer, Stop };
 
+struct Playing {
+    ClipVolume volume;
+    std::filesystem::path path;
+    size_t count = 0;
+};
+
 class Player {
 public:
     explicit Player(HWND window);
@@ -37,6 +45,8 @@ public:
     bool Play(const std::wstring& device, const std::filesystem::path& path, ClipVolume volume,
               RepeatMode repeat, bool preview = false);
     void Stop();
+    void StopPreview();
+    Playing State(bool preview);
 
 private:
     struct Request {
@@ -57,6 +67,8 @@ private:
     std::mutex mutex_;
     bool quit_ = false;
     bool stop_ = false;
+    bool stopPreview_ = false;
+    std::array<Playing, 2> playing_{};
     std::deque<Request> requests_;
     std::thread thread_;
 };

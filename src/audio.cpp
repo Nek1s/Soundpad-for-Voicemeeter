@@ -129,6 +129,7 @@ std::shared_ptr<const Clip> ReadWav(const std::filesystem::path& path) {
 struct Voice {
     std::shared_ptr<const Clip> clip;
     ClipVolume volume;
+    std::filesystem::path path;
     size_t frame = 0;
 
     size_t Remaining() const { return clip->Frames() - frame; }
@@ -345,6 +346,21 @@ void Player::Stop() {
     SetEvent(command_);
 }
 
+void Player::StopPreview() {
+    if (!thread_.joinable()) return;
+    {
+        std::lock_guard lock(mutex_);
+        std::erase_if(requests_, [](const auto& request) { return request.preview; });
+        stopPreview_ = true;
+    }
+    SetEvent(command_);
+}
+
+Playing Player::State(bool preview) {
+    std::lock_guard lock(mutex_);
+    return playing_[preview ? 1 : 0];
+}
+
 void Player::Report(unsigned error, bool preview) {
     PostMessageW(window_, audioErrorMessage, error, preview);
 }
@@ -357,6 +373,8 @@ void Player::Run() {
             std::wstring device;
             std::vector<Voice> voices;
             HANDLE ready = nullptr;
+            const void* reportedClip = nullptr;
+            size_t reportedCount = 0;
 
             void Stop() {
                 stream.Close();
@@ -383,14 +401,18 @@ void Player::Run() {
             if (event == WAIT_OBJECT_0) {
                 std::deque<Request> requests;
                 bool stop;
+                bool stopPreview;
                 {
                     std::lock_guard lock(mutex_);
                     if (quit_) break;
                     stop = std::exchange(stop_, false);
+                    stopPreview = std::exchange(stopPreview_, false);
                     requests.swap(requests_);
                 }
                 if (stop) {
                     for (auto& channel : channels) channel.Stop();
+                } else if (stopPreview) {
+                    channels[1].Stop();
                 }
                 for (const auto& request : requests) {
                     if (FAILED(com)) {
@@ -434,14 +456,31 @@ void Player::Run() {
                         }
                     }
                     if (channel.voices.size() == maxVoices) channel.voices.erase(channel.voices.begin());
-                    channel.voices.push_back({std::move(clip), request.volume});
+                    channel.voices.push_back({std::move(clip), request.volume, request.path});
                 }
             } else if (event >= WAIT_OBJECT_0 + count) {
                 Report(static_cast<unsigned>(HRESULT_FROM_WIN32(GetLastError())));
                 break;
             }
 
-            for (auto& channel : channels) {
+            for (size_t lane = 0; lane < channels.size(); ++lane) {
+                auto& channel = channels[lane];
+                // An empty voice list can still have audible samples in the endpoint buffer.
+                if (!channel.voices.empty() || !channel.stream.started) {
+                    const auto total = channel.voices.size();
+                    const auto* latest = total ? &channel.voices.back() : nullptr;
+                    const auto identity = latest ? latest->volume.get() : nullptr;
+                    if (channel.reportedCount != total || channel.reportedClip != identity) {
+                        Playing state = latest ? Playing{latest->volume, latest->path, total} : Playing{};
+                        {
+                            std::lock_guard lock(mutex_);
+                            playing_[lane] = std::move(state);
+                        }
+                        channel.reportedCount = total;
+                        channel.reportedClip = identity;
+                        PostMessageW(window_, playbackChangedMessage, lane, 0);
+                    }
+                }
                 if (!channel.stream.client || (event != WAIT_OBJECT_0 && active[event - WAIT_OBJECT_0] != &channel)) continue;
                 auto hr = channel.stream.Fill(channel.voices);
                 if (SUCCEEDED(hr) && channel.stream.client && !channel.stream.started) {
@@ -451,6 +490,15 @@ void Player::Run() {
                 if (FAILED(hr)) {
                     Report(static_cast<unsigned>(hr), &channel == &channels[1]);
                     channel.Stop();
+                }
+                if (!channel.stream.started && channel.reportedCount) {
+                    {
+                        std::lock_guard lock(mutex_);
+                        playing_[lane] = {};
+                    }
+                    channel.reportedCount = 0;
+                    channel.reportedClip = nullptr;
+                    PostMessageW(window_, playbackChangedMessage, lane, 0);
                 }
             }
         }

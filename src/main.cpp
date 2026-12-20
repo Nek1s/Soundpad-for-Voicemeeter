@@ -6,6 +6,7 @@
 
 #include <commctrl.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -19,12 +20,22 @@ constexpr UINT trayMessage = WM_APP + 2;
 constexpr UINT normalizationMessage = WM_APP + 3;
 constexpr UINT firstRunMessage = WM_APP + 4;
 constexpr UINT importMessage = WM_APP + 5;
+constexpr UINT refreshRenamedMessage = WM_APP + 9;
 constexpr UINT_PTR mixerTimer = 1;
 constexpr int firstHotkey = 100;
 constexpr int stopHotkey = 98;
 constexpr size_t lastHotkeyRow = (0xbfff - firstHotkey - 1) / 2;
-constexpr int windowWidth = 840;
-constexpr int windowHeight = 516;
+constexpr int windowWidth = 940;
+constexpr int windowHeight = 568;
+constexpr int minWindowWidth = 828;
+constexpr int minWindowHeight = 565;
+
+enum Anchor : unsigned { moveRight = 1, growWide = 2, growTall = 4, moveDown = 8 };
+struct Placement {
+    HWND window;
+    int x, y, width, height;
+    unsigned anchor;
+};
 
 enum Control : int {
     outputPicker = 10, refresh, clipList, play, stop, showMixer, routeA1, routeB1, mute,
@@ -32,7 +43,8 @@ enum Control : int {
     autoStart, hotkeyTarget, hotkeyEditor, saveHotkey, clearHotkey,
     searchClips, filterFavorites, favoriteClip, normalizeClip, repeatAction, chooseFolder,
     profilePicker = 37, newProfile, previewClip, previewPicker, editSelectedHotkey, profileNameInput,
-    routeA2, routeA3, routeA4, routeA5, routeB2, routeB3, openFolder
+    routeA2, routeA3, routeA4, routeA5, routeB2, routeB3, openFolder,
+    resetVolume, renameClip, revealClip, contextFavorite
 };
 
 struct Bus {
@@ -92,6 +104,10 @@ std::wstring SavedDevice() {
     return {};
 }
 
+std::wstring DisplayOutputName(const Output& output) {
+    return output.name.substr(0, output.name.rfind(L" (VB-Audio"));
+}
+
 int Strip(long edition, unsigned input) {
     switch (edition) {
         case 1: return input == 0 ? 2 : -1;
@@ -127,52 +143,69 @@ public:
                                  0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
         const auto title = Label(L"VM Soundpad", 20, 13, 260, 34);
         if (titleFont_) SendMessageW(title, WM_SETFONT, reinterpret_cast<WPARAM>(titleFont_), TRUE);
-        Label(L"Профиль хоткеев", 396, 21, 122, 23);
+        Label(L"Профиль хоткеев", 496, 21, 122, 23, moveRight);
         profilesPicker_ = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                              526, 17, 166, 180, profilePicker);
-        Button(L"Настройки", 708, 16, 112, settingsButton);
-        status_ = Label(L"", 20, 477, 795, 33);
+                              626, 17, 166, 180, profilePicker, moveRight);
+        Button(L"Настройки", 808, 16, 112, settingsButton, BS_PUSHBUTTON, moveRight);
+        status_ = Label(L"", 20, 528, 899, 32, growWide | moveDown);
 
         pageControls_ = &libraryControls_;
-        Add(L"BUTTON", L"Библиотека", BS_GROUPBOX, 16, 57, 463, 397);
-        Add(L"BUTTON", L"Выбранный звук", BS_GROUPBOX, 491, 57, 331, 230);
+        Add(L"BUTTON", L"Библиотека", BS_GROUPBOX, 16, 57, 518, 464, 0, growWide | growTall);
+        Add(L"BUTTON", L"Выбранный звук", BS_GROUPBOX, 548, 57, 374, 273, 0, moveRight);
+        Label(L"Поиск · Ctrl+F", 28, 78, 204, 19);
         search_ = Add(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
-                      28, 85, 298, 25, searchClips);
-        SendMessageW(search_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Поиск по названию"));
+                      28, 99, 346, 25, searchClips, growWide);
+        SendMessageW(search_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Введите название"));
         SendMessageW(search_, EM_SETLIMITTEXT, 255, 0);
-        addButton_ = Button(L"Добавить звуки…", 334, 83, 133, addSounds);
-        favoritesOnly_ = Button(L"Только избранное", 28, 117, 185, filterFavorites, BS_AUTOCHECKBOX);
-        Button(L"Открыть папку", 215, 116, 132, openFolder);
-        Button(L"Обновить", 355, 116, 112, refresh);
-        list_ = Add(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT |
-                    WS_TABSTOP, 28, 149, 439, 292, clipList);
-        selectionLabel_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 505, 84, 302, 21);
-        playButton_ = Button(L"В Voicemeeter", 505, 113, 144, play);
-        previewButton_ = Button(L"Прослушать", 663, 113, 143, previewClip);
-        stopButton_ = Button(L"Стоп", 505, 151, 144, stop);
-        editHotkey_ = Button(L"Настроить хоткей", 663, 151, 143, editSelectedHotkey);
-        volumeLabel_ = Label(L"Громкость звука", 505, 191, 145, 22);
+        addButton_ = Button(L"Добавить звуки…", 386, 98, 136, addSounds, BS_PUSHBUTTON, moveRight);
+        favoritesOnly_ = Button(L"Избранные", 28, 130, 128, filterFavorites, BS_AUTOCHECKBOX);
+        Button(L"Открыть папку", 272, 130, 132, openFolder, BS_PUSHBUTTON, moveRight);
+        Button(L"Обновить", 412, 130, 110, refresh, BS_PUSHBUTTON, moveRight);
+        list_ = Add(WC_LISTVIEWW, L"", WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_NOSORTHEADER |
+                    LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_EDITLABELS, 28, 163, 494, 345,
+                    clipList, growWide | growTall);
+        ListView_SetExtendedListViewStyle(list_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
+        constexpr const wchar_t* columns[]{L"Название", L"Хоткей", L"Громкость"};
+        for (int i = 0; i < int(std::size(columns)); ++i) {
+            LVCOLUMNW column{};
+            column.mask = LVCF_TEXT | LVCF_FMT | LVCF_WIDTH;
+            column.pszText = const_cast<wchar_t*>(columns[i]);
+            column.fmt = i == 2 ? LVCFMT_RIGHT : LVCFMT_LEFT;
+            column.cx = i == 0 ? 232 : i == 1 ? 154 : 90;
+            ListView_InsertColumn(list_, i, &column);
+        }
+        selectionLabel_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 562, 82, 346, 22, 0, moveRight);
+        playButton_ = Button(L"Воспроизвести", 562, 110, 168, play, BS_OWNERDRAW, moveRight);
+        previewButton_ = Button(L"Только мне", 740, 110, 168, previewClip, BS_PUSHBUTTON, moveRight);
+        stopButton_ = Button(L"Стоп всё", 562, 145, 168, stop, BS_PUSHBUTTON, moveRight);
+        editHotkey_ = Button(L"Настроить хоткей", 740, 145, 168, editSelectedHotkey, BS_PUSHBUTTON, moveRight);
+        nowPlaying_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 562, 180, 346, 21, 0, moveRight);
+        nowPreview_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 562, 201, 346, 21, 0, moveRight);
+        Label(L"Громкость", 562, 234, 102, 22, moveRight);
+        volumeValue_ = Label(L"", 674, 234, 49, 22, moveRight);
+        resetButton_ = Button(L"Сброс", 853, 228, 55, resetVolume, BS_PUSHBUTTON, moveRight);
         volume_ = Add(TRACKBAR_CLASSW, L"", TBS_AUTOTICKS | WS_TABSTOP,
-                      649, 182, 157, 41, volumeSlider);
+                      729, 222, 120, 40, volumeSlider, moveRight);
         SendMessageW(volume_, TBM_SETRANGE, FALSE, MAKELPARAM(0, maxClipVolume));
         SendMessageW(volume_, TBM_SETTICFREQ, 100, 0);
         SendMessageW(volume_, TBM_SETPAGESIZE, 0, 10);
-        favorite_ = Button(L"В избранном", 505, 235, 144, favoriteClip, BS_AUTOCHECKBOX);
-        normalize_ = Button(L"Выровнять", 663, 235, 143, normalizeClip);
-        Add(L"BUTTON", L"Маршрут Voicemeeter", BS_GROUPBOX, 491, 296, 331, 172);
+        favorite_ = Button(L"В избранном", 562, 277, 168, favoriteClip, BS_AUTOCHECKBOX, moveRight);
+        normalize_ = Button(L"Выровнять", 740, 277, 168, normalizeClip, BS_PUSHBUTTON, moveRight);
+        Add(L"BUTTON", L"Маршрут Voicemeeter", BS_GROUPBOX, 548, 341, 374, 180, 0, moveRight);
         output_ = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                      505, 318, 302, 170, outputPicker);
-        mixerStatus_ = Label(L"", 505, 347, 302, 30);
+                      562, 363, 346, 170, outputPicker, moveRight);
+        mixerStatus_ = Label(L"", 562, 393, 346, 22, moveRight);
+        routeStatus_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 562, 416, 346, 20, 0, moveRight);
         for (size_t i = 0; i < std::size(buses); ++i) {
             const auto& bus = buses[i];
             const bool outputA = i < 5;
             const auto column = static_cast<int>(outputA ? i : i - 5);
-            busControls_[i] = Button(bus.label, 505 + column * 43, outputA ? 375 : 400,
-                                     43, bus.control, BS_AUTOCHECKBOX);
+            busControls_[i] = Button(bus.label, 562 + column * 43, outputA ? 439 : 466,
+                                     43, bus.control, BS_AUTOCHECKBOX, moveRight);
         }
-        muted_ = Button(L"Без звука", 638, 400, 88, mute, BS_AUTOCHECKBOX);
-        mixerButton_ = Button(L"Микшер", 729, 400, 77, showMixer);
-        mixerShortcut_ = Button(L"Добавить кнопку Soundpad в Voicemeeter", 505, 432, 301, mixerShortcut);
+        muted_ = Button(L"Без звука", 697, 466, 92, mute, BS_AUTOCHECKBOX, moveRight);
+        mixerButton_ = Button(L"Микшер", 830, 466, 78, showMixer, BS_PUSHBUTTON, moveRight);
+        Label(L"A — устройства   ·   B — виртуальные выходы", 562, 497, 346, 20, moveRight);
         pageControls_ = nullptr;
 
         tray_.cbSize = sizeof(tray_);
@@ -192,6 +225,8 @@ public:
         activeProfile_ = ReadTextSetting(L"HotkeyProfile");
         PopulateProfiles();
         Reload();
+        Layout();
+        SyncPlaying();
         if (NeedsFolder()) ToggleSettings();
     }
 
@@ -204,7 +239,10 @@ public:
     }
 
     void Visible(bool visible) {
-        if (visible && !settingsOpen_) {
+        const bool poll = visible && !settingsOpen_;
+        if (mixerPolling_ == poll) return;
+        mixerPolling_ = poll;
+        if (poll) {
             SyncMixer();
             SetTimer(window_, mixerTimer, 750, nullptr);
         } else {
@@ -219,6 +257,50 @@ public:
     void Show() {
         ShowWindow(window_, SW_RESTORE);
         SetForegroundWindow(window_);
+    }
+
+    void Layout() {
+        RECT client{};
+        GetClientRect(window_, &client);
+        const int dx = std::max(static_cast<int>(client.right), minWindowWidth) - windowWidth;
+        const int dy = std::max(static_cast<int>(client.bottom), minWindowHeight) - windowHeight;
+        for (const auto& p : placements_) {
+            SetWindowPos(p.window, nullptr, p.x + (p.anchor & moveRight ? dx : 0),
+                         p.y + (p.anchor & moveDown ? dy : 0), p.width + (p.anchor & growWide ? dx : 0),
+                         p.height + (p.anchor & growTall ? dy : 0), SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if (list_) {
+            RECT area{};
+            GetClientRect(list_, &area);
+            const int width = static_cast<int>(area.right) - GetSystemMetrics(SM_CXVSCROLL);
+            ListView_SetColumnWidth(list_, 0, std::max(100, width - 237));
+            ListView_SetColumnWidth(list_, 1, 147);
+            ListView_SetColumnWidth(list_, 2, 90);
+        }
+    }
+
+    bool DrawButton(const DRAWITEMSTRUCT& draw) {
+        if (draw.hwndItem != playButton_) return false;
+        const bool disabled = (draw.itemState & ODS_DISABLED) != 0;
+        const bool pressed = (draw.itemState & ODS_SELECTED) != 0;
+        const int background = disabled ? COLOR_BTNFACE : pressed ? COLOR_HOTLIGHT : COLOR_HIGHLIGHT;
+        const int foreground = disabled ? COLOR_GRAYTEXT : COLOR_HIGHLIGHTTEXT;
+        const int saved = SaveDC(draw.hDC);
+        FillRect(draw.hDC, &draw.rcItem, GetSysColorBrush(background));
+        SetBkMode(draw.hDC, TRANSPARENT);
+        SetTextColor(draw.hDC, GetSysColor(foreground));
+        if (uiFont_) SelectObject(draw.hDC, uiFont_);
+        wchar_t text[80]{};
+        GetWindowTextW(playButton_, text, static_cast<int>(std::size(text)));
+        RECT label = draw.rcItem;
+        DrawTextW(draw.hDC, text, -1, &label, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (draw.itemState & ODS_FOCUS) {
+            RECT focus = draw.rcItem;
+            InflateRect(&focus, -3, -3);
+            DrawFocusRect(draw.hDC, &focus);
+        }
+        RestoreDC(draw.hDC, saved);
+        return true;
     }
 
     void AddTray() { trayAdded_ = Shell_NotifyIconW(NIM_ADD, &tray_) != FALSE; }
@@ -271,10 +353,7 @@ public:
             SyncMixer();
             SetDefaultStatus();
         }
-        if (id == clipList && notification == LBN_SELCHANGE) SyncSelection();
-        if (id == play || (id == clipList && notification == LBN_DBLCLK)) {
-            Play(SelectedClip());
-        }
+        if (id == play) Play(SelectedClip());
         if (id == stop) Stop();
         if (id == refresh) Reload();
         if (id == openFolder) OpenFolder();
@@ -296,6 +375,16 @@ public:
             SetDefaultStatus();
         }
         if (id == favoriteClip) ChangeFavorite();
+        if (id == contextFavorite) {
+            Button_SetCheck(favorite_, Button_GetCheck(favorite_) == BST_CHECKED ? BST_UNCHECKED : BST_CHECKED);
+            ChangeFavorite();
+        }
+        if (id == resetVolume) {
+            SendMessageW(volume_, TBM_SETPOS, TRUE, 100);
+            ChangeClipVolume(100, true);
+        }
+        if (id == renameClip) BeginRename();
+        if (id == revealClip) RevealClip();
         if (id == normalizeClip) NormalizeSelected();
         if (id == repeatAction && notification == CBN_SELCHANGE) ChangeRepeat();
         if (id == chooseFolder) ChangeFolder();
@@ -313,16 +402,92 @@ public:
 
     void VolumeScroll(HWND control, unsigned action) {
         if (control != volume_) return;
+        const auto gain = static_cast<unsigned>(SendMessageW(volume_, TBM_GETPOS, 0, 0));
+        ChangeClipVolume(gain, action != TB_THUMBTRACK);
+    }
+
+    LRESULT ListNotification(const NMHDR& message) {
+        if (message.hwndFrom != list_) return 0;
+        switch (message.code) {
+            case LVN_ITEMCHANGED: {
+                const auto& item = reinterpret_cast<const NMLISTVIEW&>(message);
+                if (!updatingList_ && (item.uChanged & LVIF_STATE) &&
+                    ((item.uOldState ^ item.uNewState) & LVIS_SELECTED)) SyncSelection();
+                break;
+            }
+            case NM_DBLCLK: {
+                const int row = reinterpret_cast<const NMITEMACTIVATE&>(message).iItem;
+                if (row >= 0 && static_cast<size_t>(row) < visibleClips_.size()) Play(visibleClips_[row]);
+                break;
+            }
+            case LVN_KEYDOWN:
+                if (reinterpret_cast<const NMLVKEYDOWN&>(message).wVKey == VK_F2) {
+                    PostMessageW(window_, WM_COMMAND, renameClip, 0);
+                }
+                break;
+            case LVN_BEGINLABELEDITW:
+                return !startingRename_;
+            case LVN_ENDLABELEDITW:
+                EndRename(reinterpret_cast<const NMLVDISPINFOW&>(message).item);
+                return FALSE;
+        }
+        return 0;
+    }
+
+    void ListMenu(HWND source, LPARAM point) {
+        if (source != list_) return;
+        POINT cursor{GET_X_LPARAM(point), GET_Y_LPARAM(point)};
+        if (cursor.x == -1 && cursor.y == -1) {
+            const auto selected = SelectedRow();
+            if (selected >= visibleClips_.size()) return;
+            RECT row{};
+            if (!ListView_GetItemRect(list_, static_cast<int>(selected), &row, LVIR_BOUNDS)) return;
+            cursor = {row.left + 12, row.bottom};
+            ClientToScreen(list_, &cursor);
+        } else {
+            LVHITTESTINFO hit{};
+            hit.pt = cursor;
+            ScreenToClient(list_, &hit.pt);
+            const int row = ListView_HitTest(list_, &hit);
+            if (row < 0) return;
+            ListView_SetItemState(list_, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        }
         const auto row = SelectedClip();
         if (row >= clips_.size()) return;
-        auto& clip = clips_[row];
-        const auto gain = static_cast<unsigned>(SendMessageW(volume_, TBM_GETPOS, 0, 0));
-        clip.volume->store(gain, std::memory_order_relaxed);
-        SyncVolumeLabel();
-        UpdateClipLabel(row);
-        if (action != TB_THUMBTRACK && !SaveClipSetting(clip.path, clip.extra, L"Volume", gain)) {
-            SetWindowTextW(status_, L"Не удалось сохранить громкость звука.");
-        }
+        const auto menu = CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu, MF_STRING, renameClip, L"Переименовать\tF2");
+        AppendMenuW(menu, MF_STRING | (clips_[row].favorite ? MF_CHECKED : MF_UNCHECKED), contextFavorite, L"Избранное");
+        AppendMenuW(menu, MF_STRING, editSelectedHotkey, L"Настроить хоткей…");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, revealClip, L"Показать файл в Проводнике");
+        const int selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                                            cursor.x, cursor.y, 0, window_, nullptr);
+        DestroyMenu(menu);
+        if (selected) Command(selected, 0);
+    }
+
+    void RefreshRenamed() {
+        if (renamedPath_.empty()) return;
+        ReloadClips(std::exchange(renamedPath_, {}));
+        SyncPlaying();
+        SetWindowTextW(status_, L"Клип переименован. Громкость, избранное и хоткеи сохранены.");
+    }
+
+    void SyncPlaying() {
+        const auto regular = player_.State(false);
+        const auto local = player_.State(true);
+        const auto line = [&](const wchar_t* prefix, const Playing& playing) {
+            const auto matching = std::ranges::find(clips_, playing.volume, &Sound::volume);
+            std::wstring text = prefix + (matching == clips_.end() ? playing.path.stem().wstring() : matching->name);
+            if (playing.count > 1) text += L" +" + std::to_wstring(playing.count - 1);
+            return text;
+        };
+        SetWindowTextW(nowPlaying_, regular.count ? line(L"В микшере · ", regular).c_str() : L"Микшер · готов");
+        SetWindowTextW(nowPreview_, local.count ? line(L"Только мне · ", local).c_str() : L"Предпрослушивание · готово");
+        localPlaying_ = local.count != 0;
+        SetWindowTextW(previewButton_, localPlaying_ ? L"Стоп локально" : L"Только мне");
+        EnableWindow(previewButton_, localPlaying_ || SelectedClip() < clips_.size());
     }
 
     void FinishNormalization(unsigned gain) {
@@ -391,9 +556,35 @@ public:
             SyncCheck(busControls_[i], edition_ >= bus.edition ? strip : -1, bus.parameter);
         }
         SyncCheck(muted_, strip, "Mute");
+        SyncRouteSummary();
         EnableWindow(mixerButton_, edition_ != 0);
         SyncMixerShortcut();
         UpdatePlayButton();
+    }
+
+    void SaveWindowSize() const {
+        if (IsIconic(window_) || IsZoomed(window_)) return;
+        RECT client{};
+        if (GetClientRect(window_, &client) && client.right >= minWindowWidth && client.bottom >= minWindowHeight) {
+            SaveSetting(settingsKey, L"WindowWidth", client.right);
+            SaveSetting(settingsKey, L"WindowHeight", client.bottom);
+        }
+    }
+
+    bool HandleKey(const MSG& message) {
+        if (message.message != WM_KEYDOWN) return false;
+        if (message.wParam == 'F' && GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0 &&
+            (!hotkeyEdit_ || GetFocus() != hotkeyEdit_)) {
+            if (settingsOpen_) ToggleSettings();
+            SetFocus(search_);
+            SendMessageW(search_, EM_SETSEL, 0, -1);
+            return true;
+        }
+        if (message.wParam == VK_ESCAPE && GetFocus() == search_ && GetWindowTextLengthW(search_)) {
+            SetWindowTextW(search_, L"");
+            return true;
+        }
+        return false;
     }
 
     void AudioError(unsigned error, bool preview) {
@@ -412,22 +603,23 @@ public:
 
 private:
     HWND Add(const wchar_t* kind, const wchar_t* text, DWORD style, int x, int y,
-             int width, int height, int id = 0) {
+             int width, int height, int id = 0, unsigned anchor = 0) {
         const auto control = CreateWindowExW(0, kind, text, WS_CHILD | WS_VISIBLE | style,
                                              x, y, width, height, window_,
                                              reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
         SendMessageW(control, WM_SETFONT,
                      reinterpret_cast<WPARAM>(uiFont_ ? uiFont_ : GetStockObject(DEFAULT_GUI_FONT)), TRUE);
         if (pageControls_) pageControls_->push_back(control);
+        placements_.push_back({control, x, y, width, height, anchor});
         return control;
     }
 
-    HWND Label(const wchar_t* text, int x, int y, int width, int height) {
-        return Add(L"STATIC", text, SS_LEFT, x, y, width, height);
+    HWND Label(const wchar_t* text, int x, int y, int width, int height, unsigned anchor = 0) {
+        return Add(L"STATIC", text, SS_LEFT, x, y, width, height, 0, anchor);
     }
 
-    HWND Button(const wchar_t* text, int x, int y, int width, int id, DWORD style = BS_PUSHBUTTON) {
-        return Add(L"BUTTON", text, style | WS_TABSTOP, x, y, width, 25, id);
+    HWND Button(const wchar_t* text, int x, int y, int width, int id, DWORD style = BS_PUSHBUTTON, unsigned anchor = 0) {
+        return Add(L"BUTTON", text, style | WS_TABSTOP, x, y, width, 27, id, anchor);
     }
 
     void Reload() {
@@ -444,7 +636,8 @@ private:
         int compatible = -1;
         for (size_t i = 0; i < outputs_.size(); ++i) {
             const auto& output = outputs_[i];
-            SendMessageW(output_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(output.name.c_str()));
+            const auto label = DisplayOutputName(output);
+            SendMessageW(output_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
             if (edition_ && Strip(edition_, output.input) < 0) continue;
             if (compatible < 0) compatible = static_cast<int>(i);
             if (output.id == preference) preferred = static_cast<int>(i);
@@ -460,14 +653,16 @@ private:
         SetDefaultStatus();
     }
 
-    void ReloadClips() {
+    void ReloadClips(const std::filesystem::path& preferred = {}) {
         const auto previous = SelectedClip();
-        const auto selectedPath = previous < clips_.size() ? clips_[previous].path : std::filesystem::path{};
+        const auto selectedPath = !preferred.empty() ? preferred
+            : previous < clips_.size() ? clips_[previous].path : std::filesystem::path{};
         for (auto& clip : clips_) {
             if (clip.binding.id) UnregisterHotKey(window_, clip.binding.id);
             clip.binding.id = 0;
         }
         auto oldClips = std::move(clips_);
+        if (!preferred.empty()) std::ranges::sort(oldClips, {}, &Sound::path);
         clips_.clear();
 
         std::vector<std::filesystem::path> paths;
@@ -599,23 +794,38 @@ private:
         wchar_t query[256]{};
         GetWindowTextW(search_, query, static_cast<int>(std::size(query)));
         const bool favoritesOnly = Button_GetCheck(favoritesOnly_) == BST_CHECKED;
+        const bool redraw = (GetWindowLongPtrW(list_, GWL_STYLE) & WS_VISIBLE) != 0;
+        updatingList_ = true;
         visibleClips_.clear();
-        SendMessageW(list_, WM_SETREDRAW, FALSE, 0);
-        SendMessageW(list_, LB_RESETCONTENT, 0, 0);
-        size_t selection = 0;
+        if (redraw) SendMessageW(list_, WM_SETREDRAW, FALSE, 0);
+        ListView_DeleteAllItems(list_);
+        int selection = 0;
         for (size_t i = 0; i < clips_.size(); ++i) {
             const auto& clip = clips_[i];
             if (favoritesOnly && !clip.favorite) continue;
             if (*query && FindNLSStringEx(LOCALE_NAME_INVARIANT, FIND_FROMSTART | NORM_IGNORECASE,
                                           clip.name.c_str(), -1, query, -1, nullptr, nullptr, nullptr, 0) < 0) continue;
-            const auto label = SoundLabel(clip);
-            if (SendMessageW(list_, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str())) < 0) break;
-            if (i == preferredClip) selection = visibleClips_.size();
+            auto name = SoundName(clip);
+            LVITEMW item{};
+            item.mask = LVIF_TEXT;
+            item.iItem = static_cast<int>(visibleClips_.size());
+            item.pszText = name.data();
+            const int row = ListView_InsertItem(list_, &item);
+            if (row < 0) break;
+            if (i == preferredClip) selection = row;
+            SetCell(row, 1, SoundHotkey(clip));
+            SetCell(row, 2, VolumeText(clip));
             visibleClips_.push_back(i);
         }
-        if (!visibleClips_.empty()) SendMessageW(list_, LB_SETCURSEL, selection, 0);
-        SendMessageW(list_, WM_SETREDRAW, TRUE, 0);
-        InvalidateRect(list_, nullptr, TRUE);
+        if (!visibleClips_.empty()) {
+            ListView_SetItemState(list_, selection, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            ListView_EnsureVisible(list_, selection, FALSE);
+        }
+        if (redraw) {
+            SendMessageW(list_, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(list_, nullptr, TRUE);
+        }
+        updatingList_ = false;
         SyncSelection();
     }
 
@@ -629,19 +839,30 @@ private:
         return true;
     }
 
-    std::wstring SoundLabel(const Sound& clip) const {
-        auto label = std::to_wstring(clip.volume->load(std::memory_order_relaxed)) + L"%  ·  ";
-        if (clip.favorite) label += L"★ ";
-        label += clip.name;
-        if (clip.binding.chord) {
-            label += L"    ·    " + HotkeyText(clip.binding.chord);
-            if (!clip.binding.id) label += L" (занят)";
-        }
-        return label;
+    static std::wstring SoundName(const Sound& clip) {
+        return clip.favorite ? L"★ " + clip.name : clip.name;
+    }
+
+    static std::wstring SoundHotkey(const Sound& clip) {
+        if (!clip.binding.chord) return L"";
+        auto text = HotkeyText(clip.binding.chord);
+        if (!clip.binding.id) text += L" (занят)";
+        return text;
+    }
+
+    static std::wstring VolumeText(const Sound& clip) {
+        return std::to_wstring(clip.volume->load(std::memory_order_relaxed)) + L"%";
+    }
+
+    void SetCell(int row, int column, std::wstring text) {
+        LVITEMW item{};
+        item.iSubItem = column;
+        item.pszText = text.data();
+        SendMessageW(list_, LVM_SETITEMTEXTW, row, reinterpret_cast<LPARAM>(&item));
     }
 
     size_t SelectedRow() const {
-        return static_cast<size_t>(SendMessageW(list_, LB_GETCURSEL, 0, 0));
+        return static_cast<size_t>(ListView_GetNextItem(list_, -1, LVNI_SELECTED));
     }
 
     size_t SelectedClip() const {
@@ -652,14 +873,69 @@ private:
     void UpdateClipLabel(size_t clip) {
         const auto entry = std::ranges::lower_bound(visibleClips_, clip);
         if (entry == visibleClips_.end() || *entry != clip) return;
-        const auto row = static_cast<size_t>(entry - visibleClips_.begin());
-        const auto selected = SelectedRow();
-        const auto top = SendMessageW(list_, LB_GETTOPINDEX, 0, 0);
-        const auto label = SoundLabel(clips_[clip]);
-        SendMessageW(list_, LB_DELETESTRING, row, 0);
-        SendMessageW(list_, LB_INSERTSTRING, row, reinterpret_cast<LPARAM>(label.c_str()));
-        SendMessageW(list_, LB_SETCURSEL, selected, 0);
-        SendMessageW(list_, LB_SETTOPINDEX, top, 0);
+        const auto row = static_cast<int>(entry - visibleClips_.begin());
+        SetCell(row, 0, SoundName(clips_[clip]));
+        SetCell(row, 1, SoundHotkey(clips_[clip]));
+        SetCell(row, 2, VolumeText(clips_[clip]));
+    }
+
+    void ChangeClipVolume(unsigned gain, bool persist) {
+        const auto clip = SelectedClip();
+        if (clip >= clips_.size()) return;
+        auto& sound = clips_[clip];
+        sound.volume->store(gain, std::memory_order_relaxed);
+        SyncVolumeLabel();
+        SetCell(static_cast<int>(SelectedRow()), 2, VolumeText(sound));
+        if (persist && !SaveClipSetting(sound.path, sound.extra, L"Volume", gain)) {
+            SetWindowTextW(status_, L"Не удалось сохранить громкость звука.");
+        }
+    }
+
+    void BeginRename() {
+        const auto clip = SelectedClip();
+        if (clip >= clips_.size()) return;
+        if (importer_.joinable() || normalizingVolume_ == clips_[clip].volume) {
+            SetWindowTextW(status_, L"Переименование доступно после обработки файла.");
+            return;
+        }
+        SetFocus(list_);
+        startingRename_ = true;
+        const auto edit = ListView_EditLabel(list_, static_cast<int>(SelectedRow()));
+        startingRename_ = false;
+        if (!edit) return;
+        SendMessageW(edit, EM_SETLIMITTEXT, 240, 0);
+        SetWindowTextW(edit, clips_[clip].name.c_str());
+        SendMessageW(edit, EM_SETSEL, 0, -1);
+    }
+
+    void EndRename(const LVITEMW& item) {
+        if (!item.pszText || item.iItem < 0 || static_cast<size_t>(item.iItem) >= visibleClips_.size()) return;
+        auto& clip = clips_[visibleClips_[item.iItem]];
+        const std::wstring name(item.pszText);
+        if (name == clip.name) return;
+        if (name.empty() || name.size() > 240 || name.find_first_of(L"<>:\"/\\|?*") != std::wstring::npos ||
+            std::ranges::any_of(name, [](wchar_t c) { return c < 32; }) || name.back() == L'.' || name.back() == L' ') {
+            SetWindowTextW(status_, L"Введите допустимое имя файла без точки или пробела в конце.");
+            return;
+        }
+        const auto to = clip.path.parent_path() / (name + clip.path.extension().wstring());
+        if (!RenameClipFile(clip.path, to, clip.extra)) {
+            SetWindowTextW(status_, L"Не удалось переименовать клип. Проверьте имя и доступ к файлу.");
+            return;
+        }
+        clip.path = to;
+        clip.name = name;
+        renamedPath_ = to;
+        PostMessageW(window_, refreshRenamedMessage, 0, 0);
+    }
+
+    void RevealClip() {
+        const auto clip = SelectedClip();
+        if (clip >= clips_.size()) return;
+        const auto item = ILCreateFromPathW(clips_[clip].path.c_str());
+        const auto result = item ? SHOpenFolderAndSelectItems(item, 0, nullptr, 0) : E_FAIL;
+        if (item) ILFree(item);
+        if (FAILED(result)) OpenFolder();
     }
 
     bool StopIsTarget() const {
@@ -667,16 +943,14 @@ private:
     }
 
     void SyncStopButton() {
-        auto text = std::wstring(L"Стоп");
+        auto text = std::wstring(L"Стоп всё");
         if (stopBinding_.id) text += L" · " + HotkeyText(stopBinding_.chord);
         SetWindowTextW(stopButton_, text.c_str());
     }
 
     void SyncVolumeLabel() {
         const auto row = SelectedClip();
-        const auto text = row < clips_.size() ? L"Громкость звука " +
-            std::to_wstring(clips_[row].volume->load(std::memory_order_relaxed)) + L"%" : L"Громкость звука";
-        SetWindowTextW(volumeLabel_, text.c_str());
+        SetWindowTextW(volumeValue_, row < clips_.size() ? VolumeText(clips_[row]).c_str() : L"—");
     }
 
     void SyncSelection() {
@@ -685,7 +959,8 @@ private:
         const bool selected = row < clips_.size();
         SetWindowTextW(selectionLabel_, selected ? clips_[row].name.c_str() : L"Выберите звук в библиотеке");
         EnableWindow(volume_, selected);
-        EnableWindow(previewButton_, selected);
+        EnableWindow(previewButton_, selected || localPlaying_);
+        EnableWindow(resetButton_, selected);
         EnableWindow(editHotkey_, selected);
         EnableWindow(favorite_, selected);
         EnableWindow(normalize_, selected && !normalizer_.joinable());
@@ -698,47 +973,53 @@ private:
 
     void CreateSettings() {
         pageControls_ = &settingsControls_;
-        Add(L"BUTTON", L"Папка библиотеки", BS_GROUPBOX, 16, 57, 458, 95);
+        Add(L"BUTTON", L"Папка библиотеки", BS_GROUPBOX, 16, 57, 518, 106, 0, growWide);
         folderPath_ = Add(L"EDIT", L"", WS_BORDER | ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP,
-                          29, 89, 316, 25);
-        Button(L"Выбрать…", 355, 87, 105, chooseFolder);
-        Label(L"Здесь хранятся все звуки панели.", 29, 121, 427, 21);
-        Add(L"BUTTON", L"Предпрослушивание", BS_GROUPBOX, 16, 167, 458, 102);
-        Label(L"Локальный выход Windows или отдельный вход A1", 29, 193, 427, 20);
+                          29, 88, 366, 25, 0, growWide);
+        Button(L"Сменить…", 405, 86, 116, chooseFolder, BS_PUSHBUTTON, moveRight);
+        Label(L"Импорт и поиск звуков используют эту папку.", 29, 124, 492, 22, growWide);
+        Add(L"BUTTON", L"Локальное прослушивание", BS_GROUPBOX, 16, 176, 518, 106, 0, growWide);
+        Label(L"Выход Windows или отдельный вход Voicemeeter с A1", 29, 203, 492, 20, growWide);
         previewOutput_ = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                             29, 217, 431, 166, previewPicker);
-        Add(L"BUTTON", L"Поведение", BS_GROUPBOX, 16, 285, 458, 169);
-        autoStart_ = Button(L"Запускать в трее при входе в Windows", 29, 313, 430, autoStart, BS_AUTOCHECKBOX);
-        Label(L"Повторное нажатие", 29, 360, 420, 20);
+                             29, 228, 492, 166, previewPicker, growWide);
+        Add(L"BUTTON", L"Поведение", BS_GROUPBOX, 16, 295, 518, 226, 0, growWide);
+        autoStart_ = Button(L"Запускать в трее при входе в Windows", 29, 320, 492, autoStart, BS_AUTOCHECKBOX, growWide);
+        Label(L"Повторное нажатие на хоткей клипа", 29, 361, 492, 20, growWide);
         repeatPicker_ = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP,
-                            29, 384, 431, 120, repeatAction);
+                            29, 386, 492, 120, repeatAction, growWide);
         for (const auto mode : {L"Воспроизвести ещё одну копию", L"Остановить этот звук"}) {
             SendMessageW(repeatPicker_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(mode));
         }
         SendMessageW(repeatPicker_, CB_SETCURSEL, repeat_ == RepeatMode::Stop ? 1 : 0, 0);
 
-        Add(L"BUTTON", L"Новый профиль", BS_GROUPBOX, 491, 57, 331, 95);
+        Add(L"BUTTON", L"Новый профиль хоткеев", BS_GROUPBOX, 548, 57, 374, 106, 0, moveRight);
         profileName_ = Add(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
-                           505, 89, 191, 25, profileNameInput);
+                           562, 88, 224, 25, profileNameInput, moveRight);
         SendMessageW(profileName_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Название профиля"));
         SendMessageW(profileName_, EM_SETLIMITTEXT, 48, 0);
-        Button(L"Создать", 705, 87, 102, newProfile);
+        Button(L"Создать", 795, 86, 113, newProfile, BS_PUSHBUTTON, moveRight);
+        Label(L"Профиль выбирается в верхней панели.", 562, 124, 346, 22, moveRight);
 
-        Add(L"BUTTON", L"Назначения активного профиля", BS_GROUPBOX, 491, 167, 331, 287);
-        settingsClip_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 505, 192, 302, 22);
-        Label(L"Назначить хоткей для", 505, 228, 302, 19);
+        Add(L"BUTTON", L"Хоткей активного профиля", BS_GROUPBOX, 548, 176, 374, 228, 0, moveRight);
+        settingsClip_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 562, 199, 346, 22, 0, moveRight);
+        Label(L"Назначить хоткей для", 562, 230, 346, 19, moveRight);
         hotkeyTarget_ = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP,
-                           505, 251, 302, 130, hotkeyTarget);
+                           562, 253, 346, 130, hotkeyTarget, moveRight);
         for (const auto option : {L"Выбранного звука", L"Остановки всех звуков"}) {
             SendMessageW(hotkeyTarget_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(option));
         }
         SendMessageW(hotkeyTarget_, CB_SETCURSEL, 0, 0);
-        Label(L"Нажмите сочетание в поле", 505, 289, 301, 20);
-        hotkeyEdit_ = Add(HOTKEY_CLASSW, L"", WS_BORDER | WS_TABSTOP, 505, 314, 301, 25, hotkeyEditor);
-        saveHotkey_ = Button(L"Назначить", 505, 354, 144, saveHotkey);
-        clearHotkey_ = Button(L"Снять", 663, 354, 144, clearHotkey);
+        Label(L"Нажмите сочетание в поле", 562, 285, 346, 20, moveRight);
+        hotkeyEdit_ = Add(HOTKEY_CLASSW, L"", WS_BORDER | WS_TABSTOP, 562, 309, 346, 25, hotkeyEditor, moveRight);
+        saveHotkey_ = Button(L"Назначить", 562, 347, 168, saveHotkey, BS_PUSHBUTTON, moveRight);
+        clearHotkey_ = Button(L"Снять", 740, 347, 168, clearHotkey, BS_PUSHBUTTON, moveRight);
+        Add(L"BUTTON", L"Быстрый доступ из Voicemeeter Potato", BS_GROUPBOX, 548, 417, 374, 104, 0, moveRight);
+        shortcutStatus_ = Label(L"", 562, 442, 346, 22, moveRight);
+        mixerShortcut_ = Button(L"Добавить кнопку Soundpad в Voicemeeter", 562, 472, 346,
+                                mixerShortcut, BS_PUSHBUTTON, moveRight);
         pageControls_ = nullptr;
         SyncFolderSetting();
+        Layout();
     }
 
     void ToggleSettings() {
@@ -751,6 +1032,8 @@ private:
             SyncPreviewOutputs();
             Button_SetCheck(autoStart_, AutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED);
             SyncHotkeyEditor();
+            RefreshEdition();
+            SyncMixerShortcut();
         } else if (GetFocus() && !IsWindowVisible(GetFocus())) {
             SetFocus(GetDlgItem(window_, settingsButton));
         }
@@ -951,7 +1234,7 @@ private:
         }
         for (size_t i = 0; i < outputs_.size(); ++i) {
             const auto& output = outputs_[i];
-            const auto label = L"Только A1 · " + output.name;
+            const auto label = L"Только A1 · " + DisplayOutputName(output);
             SendMessageW(previewOutput_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
             if (output.id == saved) selected = localOutputs_.size() + i + 1;
         }
@@ -988,6 +1271,10 @@ private:
     }
 
     void Preview() {
+        if (localPlaying_) {
+            player_.StopPreview();
+            return;
+        }
         const auto row = SelectedClip();
         if (row >= clips_.size()) return;
         const auto id = ReadTextSetting(L"PreviewOutput");
@@ -1032,6 +1319,22 @@ private:
         EnableWindow(control, ok);
     }
 
+    void SyncRouteSummary() {
+        std::wstring route;
+        for (size_t i = 0; i < std::size(buses); ++i) {
+            if (Button_GetCheck(busControls_[i]) != BST_CHECKED) continue;
+            if (!route.empty()) route += L" + ";
+            route += buses[i].label;
+        }
+        if (SelectedStrip() < 0) route = L"Ожидание подключения";
+        else if (Button_GetCheck(muted_) == BST_CHECKED) route = L"Маршрут приглушён";
+        else if (route.empty()) route = L"Выберите одну или несколько шин";
+        else route = L"Подача · " + route;
+        if (route == routeSummary_) return;
+        routeSummary_ = std::move(route);
+        SetWindowTextW(routeStatus_, routeSummary_.c_str());
+    }
+
     void SetMixerValue(HWND control, const char* suffix, long requiredEdition = 1) {
         const auto* before = SelectedOutput();
         const auto value = Button_GetCheck(control) == BST_CHECKED ? 1.0f : 0.0f;
@@ -1041,6 +1344,8 @@ private:
             !remote_.Write(Parameter(strip, suffix).c_str(), value)) {
             SyncMixer();
             SetWindowTextW(status_, L"Voicemeeter не принял команду.");
+        } else {
+            SyncRouteSummary();
         }
     }
 
@@ -1049,10 +1354,15 @@ private:
     }
 
     void SyncMixerShortcut() {
+        if (!mixerShortcut_) return;
         const bool available = edition_ == 3 && remote_.SupportsMixerButton();
+        const bool registered = mixerShortcutEnabled_ && ShortcutRegistered();
         EnableWindow(mixerShortcut_, available || mixerShortcutEnabled_);
         SetWindowTextW(mixerShortcut_, !mixerShortcutEnabled_ ? L"Добавить кнопку Soundpad в Voicemeeter"
-            : ShortcutRegistered() ? L"Убрать кнопку Soundpad из Voicemeeter" : L"Отменить добавление кнопки");
+            : registered ? L"Убрать кнопку Soundpad из Voicemeeter" : L"Отменить добавление кнопки");
+        SetWindowTextW(shortcutStatus_, registered ? L"Кнопка подключена к микшеру" :
+            mixerShortcutEnabled_ ? L"Ожидается подключение к Potato" :
+            available ? L"Кнопка выключена" : L"Доступно в Voicemeeter Potato 3.1.2.9+");
     }
 
     void ToggleMixerShortcut() {
@@ -1146,6 +1456,11 @@ private:
     bool mixerShortcutEnabled_ = false;
     bool settingsOpen_ = false;
     bool folderScanFailed_ = false;
+    bool mixerPolling_ = false;
+    bool localPlaying_ = false;
+    bool startingRename_ = false;
+    bool updatingList_ = false;
+    std::filesystem::path renamedPath_;
     RepeatMode repeat_ = RepeatMode::Layer;
     std::thread normalizer_;
     std::thread importer_;
@@ -1159,8 +1474,10 @@ private:
     std::vector<HWND> settingsControls_;
     std::vector<HWND> libraryControls_;
     std::vector<HWND>* pageControls_ = nullptr;
+    std::vector<Placement> placements_;
     std::vector<std::wstring> profiles_;
     std::wstring activeProfile_;
+    std::wstring routeSummary_;
     HFONT uiFont_ = nullptr;
     HFONT titleFont_ = nullptr;
     HWND output_ = nullptr;
@@ -1177,7 +1494,10 @@ private:
     HWND playButton_ = nullptr;
     HWND stopButton_ = nullptr;
     HWND volume_ = nullptr;
-    HWND volumeLabel_ = nullptr;
+    HWND volumeValue_ = nullptr;
+    HWND resetButton_ = nullptr;
+    HWND nowPlaying_ = nullptr;
+    HWND nowPreview_ = nullptr;
     HWND autoStart_ = nullptr;
     HWND hotkeyTarget_ = nullptr;
     HWND hotkeyEdit_ = nullptr;
@@ -1193,10 +1513,20 @@ private:
     HWND profilesPicker_ = nullptr;
     HWND profileName_ = nullptr;
     HWND mixerStatus_ = nullptr;
+    HWND routeStatus_ = nullptr;
+    HWND shortcutStatus_ = nullptr;
     HWND status_ = nullptr;
 };
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+    if (message == WM_GETMINMAXINFO) {
+        RECT rect{0, 0, minWindowWidth, minWindowHeight};
+        AdjustWindowRectEx(&rect, static_cast<DWORD>(GetWindowLongPtrW(window, GWL_STYLE)), FALSE,
+                           static_cast<DWORD>(GetWindowLongPtrW(window, GWL_EXSTYLE)));
+        auto* limits = reinterpret_cast<MINMAXINFO*>(lparam);
+        limits->ptMinTrackSize = {rect.right - rect.left, rect.bottom - rect.top};
+        return 0;
+    }
     if (message == WM_CREATE) {
         auto* app = new App(window);
         SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(app));
@@ -1214,11 +1544,16 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
                 return 0;
             case WM_HOTKEY: app->Hotkey(static_cast<int>(wparam), lparam); return 0;
             case WM_HSCROLL: app->VolumeScroll(reinterpret_cast<HWND>(lparam), LOWORD(wparam)); return 0;
+            case WM_NOTIFY: return app->ListNotification(*reinterpret_cast<const NMHDR*>(lparam));
+            case WM_CONTEXTMENU: app->ListMenu(reinterpret_cast<HWND>(wparam), lparam); return 0;
+            case WM_DRAWITEM: if (app->DrawButton(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam))) return TRUE; break;
             case WM_TIMER: app->SyncMixer(); return 0;
             case WM_SHOWWINDOW: app->Visible(wparam != 0); break;
             case WM_SIZE:
+                if (wparam != SIZE_MINIMIZED) app->Layout();
                 app->Visible(wparam != SIZE_MINIMIZED && IsWindowVisible(window));
                 break;
+            case WM_EXITSIZEMOVE: app->SaveWindowSize(); break;
             case WM_CLOSE: app->Hide(); return 0;
             case WM_SYSCOMMAND:
                 if ((wparam & 0xfff0) == SC_MINIMIZE) {
@@ -1228,11 +1563,13 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
                 break;
             case trayMessage: app->TrayAction(lparam); return 0;
             case audioErrorMessage: app->AudioError(static_cast<unsigned>(wparam), lparam != 0); return 0;
+            case playbackChangedMessage: app->SyncPlaying(); return 0;
             case normalizationMessage: app->FinishNormalization(static_cast<unsigned>(wparam)); return 0;
             case firstRunMessage: app->FirstRun(); return 0;
             case importMessage: app->FinishImport(); return 0;
             case shortcutChangedMessage: app->SyncMixer(); return 0;
             case shortcutOpenMessage: app->Show(); return 0;
+            case refreshRenamedMessage: app->RefreshRenamed(); return 0;
             case WM_DESTROY:
                 SetWindowLongPtrW(window, GWLP_USERDATA, 0);
                 delete app;
@@ -1252,7 +1589,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCo
         return 0;
     }
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
-    const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_BAR_CLASSES | ICC_HOTKEY_CLASS};
+    const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_BAR_CLASSES | ICC_HOTKEY_CLASS | ICC_LISTVIEW_CLASSES};
     InitCommonControlsEx(&controls);
     WNDCLASSW wc{};
     wc.lpfnWndProc = WindowProc;
@@ -1262,15 +1599,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCo
     wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
     wc.lpszClassName = soundpadWindowClass;
     RegisterClassW(&wc);
-    constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    constexpr DWORD style = WS_OVERLAPPEDWINDOW;
     constexpr DWORD extendedStyle = WS_EX_CONTROLPARENT;
-    RECT rect{0, 0, windowWidth, windowHeight};
+    RECT area{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
+    const auto width = std::clamp<DWORD>(ReadSetting(settingsKey, L"WindowWidth").value_or(windowWidth),
+                                        minWindowWidth, std::max<DWORD>(minWindowWidth, area.right - area.left - 20));
+    const auto height = std::clamp<DWORD>(ReadSetting(settingsKey, L"WindowHeight").value_or(windowHeight),
+                                         minWindowHeight, std::max<DWORD>(minWindowHeight, area.bottom - area.top - 45));
+    RECT rect{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
     AdjustWindowRectEx(&rect, style, FALSE, extendedStyle);
     const auto window = CreateWindowExW(extendedStyle, soundpadWindowClass, L"VM Soundpad", style,
                                         CW_USEDEFAULT, CW_USEDEFAULT, rect.right - rect.left,
                                         rect.bottom - rect.top, nullptr, nullptr, instance, nullptr);
     if (window) {
-        const auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+        auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
         if (app->NeedsFolder()) {
             ShowWindow(window, SW_SHOWNORMAL);
             PostMessageW(window, firstRunMessage, 0, 0);
@@ -1279,7 +1622,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCo
         }
         MSG message{};
         while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-            if (!IsDialogMessageW(window, &message)) {
+            auto* running = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+            if (!(running && running->HandleKey(message)) && !IsDialogMessageW(window, &message)) {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }

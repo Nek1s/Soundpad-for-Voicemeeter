@@ -150,6 +150,60 @@ bool SaveProfileHotkey(const std::wstring& profile, DWORD chord, const std::file
         : SaveSetting((key + L"\\Clips").c_str(), clip.c_str(), chord);
 }
 
+bool RenameClipFile(const std::filesystem::path& from, const std::filesystem::path& to, bool extra) {
+    if (_wcsicmp(from.c_str(), to.c_str()) == 0) return MoveFileExW(from.c_str(), to.c_str(), 0) != FALSE;
+    std::error_code error;
+    if (std::filesystem::exists(to, error) || error) return false;
+
+    struct Location {
+        std::wstring key;
+        std::wstring name;
+
+        bool Store(std::optional<DWORD> value) const {
+            if (value) return SaveSetting(key.c_str(), name.c_str(), *value);
+            const auto status = RegDeleteKeyValueW(HKEY_CURRENT_USER, key.c_str(), name.c_str());
+            return status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND;
+        }
+    };
+    struct SettingMove {
+        Location from;
+        Location to;
+        std::optional<DWORD> value;
+        std::optional<DWORD> previous;
+    };
+    std::vector<SettingMove> settings;
+    const auto remember = [&](Location old, Location replacement) {
+        const auto value = ReadSetting(old.key.c_str(), old.name.c_str());
+        const auto previous = ReadSetting(replacement.key.c_str(), replacement.name.c_str());
+        if (value || previous) settings.push_back({std::move(old), std::move(replacement), value, previous});
+    };
+    for (const auto name : {L"Volume", L"Favorite", L"Hotkey"}) {
+        remember({ClipSettingsKey(from, extra, name), extra ? from.native() : name},
+                 {ClipSettingsKey(to, extra, name), extra ? to.native() : name});
+    }
+    for (const auto& profile : HotkeyProfiles()) {
+        const auto key = ProfileKey(profile) + L"\\Clips";
+        remember({key, from.native()}, {key, to.native()});
+    }
+
+    size_t saved = 0;
+    for (; saved < settings.size(); ++saved) {
+        auto& setting = settings[saved];
+        if (setting.value != setting.previous && !setting.to.Store(setting.value)) break;
+    }
+    if (saved == settings.size() && MoveFileExW(from.c_str(), to.c_str(), 0)) {
+        for (const auto& setting : settings) {
+            if (setting.value) setting.from.Store(std::nullopt);
+        }
+        return true;
+    }
+    while (saved) {
+        const auto& setting = settings[--saved];
+        if (setting.value != setting.previous) setting.to.Store(setting.previous);
+    }
+    return false;
+}
+
 std::optional<std::filesystem::path> ChooseClipFolder(HWND owner, const std::filesystem::path& current) {
     ComPtr<IFileOpenDialog> dialog;
     auto hr = CoCreateInstance(__uuidof(FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
