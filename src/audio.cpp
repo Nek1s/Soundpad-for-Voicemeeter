@@ -10,7 +10,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
 #include <memory>
 #include <utility>
 
@@ -19,6 +18,7 @@ using Microsoft::WRL::ComPtr;
 namespace {
 constexpr unsigned sampleRate = 48000;
 constexpr size_t maxVoices = 8;
+constexpr size_t maxCachedSamples = (1024 * 1024) / sizeof(int16_t);
 constexpr PROPERTYKEY friendlyName = {
     {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
 constexpr PROPERTYKEY deviceDescription = {
@@ -69,70 +69,196 @@ unsigned Read32(const char* bytes) {
     return Read16(bytes) | Read16(bytes + 2) << 16;
 }
 
-std::shared_ptr<const Clip> ReadWav(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    const auto size = file.tellg();
-    if (size < 12 || size > std::streamoff(maxClipFileSize)) return {};
+uint64_t Read64(const char* bytes) {
+    return Read32(bytes) | (uint64_t(Read32(bytes + 4)) << 32);
+}
 
-    std::vector<char> bytes(static_cast<size_t>(size));
-    file.seekg(0);
-    if (!file.read(bytes.data(), size) || std::memcmp(bytes.data(), "RIFF", 4) ||
-        std::memcmp(bytes.data() + 8, "WAVE", 4)) return {};
+class WaveFile {
+public:
+    explicit WaveFile(const std::filesystem::path& path)
+        : handle_(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
 
-    const size_t end = size_t(Read32(bytes.data() + 4)) + 8;
-    if (end < 12 || end > bytes.size()) return {};
+    ~WaveFile() { if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_); }
+    WaveFile(const WaveFile&) = delete;
+    WaveFile& operator=(const WaveFile&) = delete;
 
-    const char* format = nullptr;
-    const char* data = nullptr;
-    size_t dataSize = 0;
-    for (size_t offset = 12; end - offset >= 8;) {
-        const char* header = bytes.data() + offset;
-        const size_t length = Read32(header + 4);
-        const size_t padded = length + (length & 1);
-        if (padded > end - offset - 8) return {};
-        if (!format && std::memcmp(header, "fmt ", 4) == 0 && length >= 16) {
-            format = header + 8;
+    uint64_t Size() const {
+        LARGE_INTEGER size{};
+        return GetFileSizeEx(handle_, &size) ? static_cast<uint64_t>(size.QuadPart) : 0;
+    }
+
+    bool ReadAt(uint64_t offset, char* buffer, DWORD bytes) const {
+        LARGE_INTEGER position{};
+        position.QuadPart = static_cast<LONGLONG>(offset);
+        DWORD read = 0;
+        return SetFilePointerEx(handle_, position, nullptr, FILE_BEGIN) &&
+               ReadFile(handle_, buffer, bytes, &read, nullptr) && read == bytes;
+    }
+
+private:
+    HANDLE handle_;
+};
+
+struct WaveInfo {
+    uint64_t dataOffset = 0;
+    uint64_t frames = 0;
+    unsigned rate = 0;
+    unsigned channels = 0;
+
+    unsigned Stride() const { return channels * sizeof(int16_t); }
+};
+
+WaveInfo ReadWaveInfo(const WaveFile& file) {
+    const auto fileSize = file.Size();
+    char header[16]{};
+    if (fileSize < 12 || !file.ReadAt(0, header, 12) || std::memcmp(header + 8, "WAVE", 4)) return {};
+    const bool rf64 = std::memcmp(header, "RF64", 4) == 0;
+    if (!rf64 && std::memcmp(header, "RIFF", 4)) return {};
+
+    uint64_t riffSize = Read32(header + 4);
+    uint64_t offset = 12;
+    uint64_t extendedDataSize = 0;
+    if (rf64) {
+        char sizes[28]{};
+        if (!file.ReadAt(offset, header, 8) || std::memcmp(header, "ds64", 4)) return {};
+        const uint64_t length = Read32(header + 4);
+        if (length < sizeof(sizes) || !file.ReadAt(offset + 8, sizes, sizeof(sizes))) return {};
+        if (riffSize == UINT32_MAX) riffSize = Read64(sizes);
+        extendedDataSize = Read64(sizes + 8);
+        offset += 8 + length + (length & 1);
+    }
+    if (riffSize > fileSize - 8 || riffSize + 8 < offset) return {};
+    const uint64_t end = riffSize + 8;
+
+    WaveInfo info;
+    uint64_t dataSize = 0;
+    while (end - offset >= 8) {
+        if (!file.ReadAt(offset, header, 8)) return {};
+        uint64_t length = Read32(header + 4);
+        const bool data = std::memcmp(header, "data", 4) == 0;
+        if (rf64 && length == UINT32_MAX) {
+            if (!data) return {};
+            length = extendedDataSize;
         }
-        if (!data && std::memcmp(header, "data", 4) == 0) {
-            data = header + 8;
+        const uint64_t available = end - offset - 8;
+        if (length > available || (length & 1 && length == available)) return {};
+        if (!info.rate && length >= 16 && std::memcmp(header, "fmt ", 4) == 0) {
+            if (!file.ReadAt(offset + 8, header, sizeof(header)) ||
+                Read16(header) != WAVE_FORMAT_PCM || Read16(header + 14) != 16) return {};
+            info.channels = Read16(header + 2);
+            info.rate = Read32(header + 4);
+            if ((info.channels != 1 && info.channels != 2) || info.rate < 8000 || info.rate > 96000 ||
+                Read16(header + 12) != info.Stride()) return {};
+        }
+        if (data && !info.dataOffset) {
+            info.dataOffset = offset + 8;
             dataSize = length;
         }
-        offset += 8 + padded;
-    }
-
-    if (!format || !data || Read16(format) != WAVE_FORMAT_PCM || Read16(format + 14) != 16) return {};
-    const unsigned channels = Read16(format + 2);
-    const unsigned rate = Read32(format + 4);
-    if ((channels != 1 && channels != 2) || rate < 8000 || rate > 96000) return {};
-    const unsigned stride = channels * 2;
-    if (Read16(format + 12) != stride || dataSize % stride != 0) return {};
-    const size_t frames = dataSize / stride;
-    if (frames == 0 || frames > rate * maxClipSeconds) return {};
-
-    const size_t outputFrames = (uint64_t(frames) * sampleRate + rate - 1) / rate;
-    auto clip = std::make_shared<Clip>(Clip{channels, std::vector<int16_t>(outputFrames * channels)});
-    for (size_t i = 0; i < outputFrames; ++i) {
-        const uint64_t position = uint64_t(i) * rate;
-        const size_t frame = position / sampleRate;
-        const size_t next = std::min(frame + 1, frames - 1);
-        const float fraction = float(position % sampleRate) / sampleRate;
-        for (unsigned c = 0; c < channels; ++c) {
-            const unsigned offset = c * 2;
-            const auto first = static_cast<int16_t>(Read16(data + frame * stride + offset));
-            const auto last = static_cast<int16_t>(Read16(data + next * stride + offset));
-            clip->samples[i * channels + c] = static_cast<int16_t>(first + (last - first) * fraction);
+        if (info.rate && info.dataOffset) {
+            if (dataSize % info.Stride() != 0) return {};
+            info.frames = dataSize / info.Stride();
+            return info;
         }
+        offset += 8 + length + (length & 1);
     }
-    return clip;
+    return {};
 }
+
+class WaveReader {
+public:
+    explicit WaveReader(const std::filesystem::path& path)
+        : file_(path), info_(ReadWaveInfo(file_)) {}
+
+    unsigned Channels() const { return info_.channels; }
+
+    uint64_t Frames() const {
+        if (!info_.frames) return 0;
+        const uint64_t seconds = info_.frames / info_.rate;
+        const uint64_t tail = ((info_.frames % info_.rate) * sampleRate + info_.rate - 1) / info_.rate;
+        return seconds <= (UINT64_MAX - tail) / sampleRate ? seconds * sampleRate + tail : 0;
+    }
+
+    bool Read(int16_t* output, size_t frames) {
+        const auto stride = info_.Stride();
+        if (buffer_.empty()) buffer_.resize(std::min<uint64_t>(64 * 1024, info_.frames * stride));
+        while (frames) {
+            const uint64_t next = std::min(inputFrame_ + (phase_ != 0), info_.frames - 1);
+            if (next >= bufferEnd_) {
+                const uint64_t count = std::min<uint64_t>(info_.frames - inputFrame_, buffer_.size() / stride);
+                if (!file_.ReadAt(info_.dataOffset + inputFrame_ * stride, buffer_.data(),
+                                  static_cast<DWORD>(count * stride)))
+                    return false;
+                bufferStart_ = inputFrame_;
+                bufferEnd_ = bufferStart_ + count;
+            }
+            if (info_.rate == sampleRate) {
+                const auto count = static_cast<size_t>(std::min<uint64_t>(frames, bufferEnd_ - inputFrame_));
+                std::memcpy(output, buffer_.data() + (inputFrame_ - bufferStart_) * stride, count * stride);
+                output += count * info_.channels;
+                inputFrame_ += count;
+                frames -= count;
+                continue;
+            }
+            const auto* first = buffer_.data() + (inputFrame_ - bufferStart_) * stride;
+            const auto* last = buffer_.data() + (next - bufferStart_) * stride;
+            const float fraction = float(phase_) / sampleRate;
+            for (unsigned channel = 0; channel < info_.channels; ++channel) {
+                const auto a = static_cast<int16_t>(Read16(first + channel * sizeof(int16_t)));
+                const auto b = static_cast<int16_t>(Read16(last + channel * sizeof(int16_t)));
+                *output++ = static_cast<int16_t>(a + (b - a) * fraction);
+            }
+            phase_ += info_.rate;
+            inputFrame_ += phase_ / sampleRate;
+            phase_ %= sampleRate;
+            --frames;
+        }
+        return true;
+    }
+
+private:
+    WaveFile file_;
+    WaveInfo info_;
+    std::vector<char> buffer_;
+    uint64_t bufferStart_ = 0;
+    uint64_t bufferEnd_ = 0;
+    uint64_t inputFrame_ = 0;
+    unsigned phase_ = 0;
+};
 
 struct Voice {
     std::shared_ptr<const Clip> clip;
+    std::unique_ptr<WaveReader> reader;
     ClipVolume volume;
     std::filesystem::path path;
-    size_t frame = 0;
+    uint64_t frame = 0;
 
-    size_t Remaining() const { return clip->Frames() - frame; }
+    uint64_t Remaining() const { return (clip ? clip->Frames() : reader->Frames()) - frame; }
+
+    bool Mix(float* output, size_t count, std::array<int16_t, 4096>& scratch) {
+        const unsigned channels = clip ? clip->channels : reader->Channels();
+        const float scale = volume->load(std::memory_order_relaxed) / (100.0f * 32768.0f);
+        while (count) {
+            const auto block = std::min(count, scratch.size() / channels);
+            const int16_t* input;
+            if (clip) {
+                input = clip->samples.data() + frame * channels;
+            } else {
+                if (!reader->Read(scratch.data(), block)) {
+                    frame += Remaining();
+                    return false;
+                }
+                input = scratch.data();
+            }
+            for (size_t i = 0; i < block; ++i, input += channels, output += 2) {
+                output[0] += input[0] * scale;
+                output[1] += input[channels - 1] * scale;
+            }
+            frame += block;
+            count -= block;
+        }
+        return true;
+    }
 };
 
 struct CachedClip {
@@ -171,11 +297,12 @@ public:
             const auto periodFrames = static_cast<UINT32>((uint64_t(period) * sampleRate + 9999999) / 10000000);
             // Keep enough audio for several engine periods without queuing the whole clip.
             targetPadding = std::min(capacity, std::max(sampleRate * 30 / 1000, periodFrames * 3));
+            mixBuffer = std::make_unique<float[]>(size_t(targetPadding) * 2);
         }
         return hr;
     }
 
-    HRESULT Fill(std::vector<Voice>& voices) {
+    HRESULT Fill(std::vector<Voice>& voices, bool& readFailed) {
         UINT32 padding = 0;
         auto hr = client->GetCurrentPadding(&padding);
         if (FAILED(hr)) return hr;
@@ -184,33 +311,27 @@ public:
             return S_OK;
         }
 
-        size_t remaining = 0;
+        uint64_t remaining = 0;
         for (const auto& voice : voices) {
             remaining = std::max(remaining, voice.Remaining());
         }
         if (padding >= targetPadding) return S_OK;
-        const auto frames = static_cast<UINT32>(std::min<size_t>(remaining, targetPadding - padding));
+        const auto frames = static_cast<UINT32>(std::min<uint64_t>(remaining, targetPadding - padding));
         if (frames == 0) return S_OK;
 
+        auto* output = mixBuffer.get();
+        const size_t samples = size_t(frames) * 2;
+        std::fill_n(output, samples, 0.0f);
+        std::array<int16_t, 4096> scratch;
+        for (auto& voice : voices) {
+            const auto count = static_cast<size_t>(std::min<uint64_t>(frames, voice.Remaining()));
+            if (!voice.Mix(output, count, scratch)) readFailed = true;
+        }
+        for (size_t i = 0; i < samples; ++i) output[i] = std::clamp(output[i], -1.0f, 1.0f);
         BYTE* buffer = nullptr;
         hr = render->GetBuffer(frames, &buffer);
         if (FAILED(hr)) return hr;
-
-        auto* output = reinterpret_cast<float*>(buffer);
-        const size_t samples = size_t(frames) * 2;
-        std::fill_n(output, samples, 0.0f);
-        for (auto& voice : voices) {
-            const size_t count = std::min<size_t>(frames, voice.Remaining());
-            const unsigned channels = voice.clip->channels;
-            const auto* input = voice.clip->samples.data() + voice.frame * channels;
-            const float scale = voice.volume->load(std::memory_order_relaxed) / (100.0f * 32768.0f);
-            for (size_t i = 0; i < count; ++i, input += channels) {
-                output[i * 2] += input[0] * scale;
-                output[i * 2 + 1] += input[channels - 1] * scale;
-            }
-            voice.frame += count;
-        }
-        for (size_t i = 0; i < samples; ++i) output[i] = std::clamp(output[i], -1.0f, 1.0f);
+        std::memcpy(buffer, output, samples * sizeof(float));
         std::erase_if(voices, [](const auto& voice) { return voice.Remaining() == 0; });
         return render->ReleaseBuffer(frames, 0);
     }
@@ -218,6 +339,7 @@ public:
     void Close() {
         if (client && started) client->Stop();
         started = false;
+        mixBuffer.reset();
         render.Reset();
         client.Reset();
     }
@@ -227,26 +349,38 @@ public:
 
 private:
     ComPtr<IAudioRenderClient> render;
+    std::unique_ptr<float[]> mixBuffer;
     UINT32 targetPadding = 0;
 };
 }
 
-std::optional<unsigned> NormalizedVolume(const std::filesystem::path& path) {
-    const auto clip = ReadWav(path);
-    if (!clip) return std::nullopt;
+uint64_t WavDuration(const std::filesystem::path& path) {
+    const auto info = ReadWaveInfo(WaveFile(path));
+    if (!info.frames) return 0;
+    return std::max<uint64_t>(1, (info.frames + info.rate / 2) / info.rate);
+}
+
+std::optional<unsigned> NormalizedVolume(const std::filesystem::path& path, std::stop_token stop) {
+    WaveReader reader(path);
+    auto remaining = reader.Frames();
+    if (!remaining) return std::nullopt;
 
     constexpr double targetRms = 0.1;       // -20 dBFS
     constexpr double peakCeiling = 0.89125; // -1 dBFS
     constexpr double silence = 0.0031623;  // -50 dBFS
-    const size_t blockSamples = sampleRate / 50 * clip->channels;
+    constexpr size_t blockFrames = sampleRate / 50;
+    std::array<int16_t, blockFrames * 2> samples;
     double activeEnergy = 0;
-    size_t activeSamples = 0;
+    double activeSamples = 0;
     double peak = 0;
-    for (size_t start = 0; start < clip->samples.size(); start += blockSamples) {
-        const size_t count = std::min(blockSamples, clip->samples.size() - start);
+    while (remaining) {
+        const auto frames = static_cast<size_t>(std::min<uint64_t>(remaining, blockFrames));
+        if (stop.stop_requested() || !reader.Read(samples.data(), frames)) return std::nullopt;
+        remaining -= frames;
+        const size_t count = frames * reader.Channels();
         double energy = 0;
-        for (size_t i = start; i < start + count; ++i) {
-            const double value = clip->samples[i] / 32768.0;
+        for (size_t i = 0; i < count; ++i) {
+            const double value = samples[i] / 32768.0;
             energy += value * value;
             peak = std::max(peak, std::abs(value));
         }
@@ -433,14 +567,29 @@ void Player::Run() {
                     const auto found = std::ranges::find_if(cache, [&](const auto& item) {
                         return item.path == request.path && item.modified == modified;
                     });
-                    auto clip = found == cache.end() ? ReadWav(request.path) : found->clip;
-                    if (!clip) {
-                        Report(0, request.preview);
-                        continue;
-                    }
-                    if (found == cache.end()) {
-                        cache[nextCache] = {request.path, modified, clip};
-                        nextCache = (nextCache + 1) % cache.size();
+                    std::shared_ptr<const Clip> clip;
+                    std::unique_ptr<WaveReader> reader;
+                    if (found != cache.end()) {
+                        clip = found->clip;
+                    } else {
+                        reader = std::make_unique<WaveReader>(request.path);
+                        const auto frames = reader->Frames();
+                        const auto count = reader->Channels();
+                        if (!frames) {
+                            Report(0, request.preview);
+                            continue;
+                        }
+                        if (frames <= maxCachedSamples / count) {
+                            auto decoded = std::make_shared<Clip>(Clip{count, std::vector<int16_t>(frames * count)});
+                            if (!reader->Read(decoded->samples.data(), static_cast<size_t>(frames))) {
+                                Report(0, request.preview);
+                                continue;
+                            }
+                            reader.reset();
+                            clip = std::move(decoded);
+                            cache[nextCache] = {request.path, modified, clip};
+                            nextCache = (nextCache + 1) % cache.size();
+                        }
                     }
                     if (request.preview || channel.device != request.device) {
                         channel.Stop();
@@ -456,7 +605,7 @@ void Player::Run() {
                         }
                     }
                     if (channel.voices.size() == maxVoices) channel.voices.erase(channel.voices.begin());
-                    channel.voices.push_back({std::move(clip), request.volume, request.path});
+                    channel.voices.push_back({std::move(clip), std::move(reader), request.volume, request.path});
                 }
             } else if (event >= WAIT_OBJECT_0 + count) {
                 Report(static_cast<unsigned>(HRESULT_FROM_WIN32(GetLastError())));
@@ -482,7 +631,9 @@ void Player::Run() {
                     }
                 }
                 if (!channel.stream.client || (event != WAIT_OBJECT_0 && active[event - WAIT_OBJECT_0] != &channel)) continue;
-                auto hr = channel.stream.Fill(channel.voices);
+                bool readFailed = false;
+                auto hr = channel.stream.Fill(channel.voices, readFailed);
+                if (readFailed) Report(0, lane == 1);
                 if (SUCCEEDED(hr) && channel.stream.client && !channel.stream.started) {
                     hr = channel.stream.client->Start();
                     channel.stream.started = SUCCEEDED(hr);

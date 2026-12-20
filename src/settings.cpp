@@ -198,13 +198,13 @@ bool RenameClipFile(const std::filesystem::path& from, const std::filesystem::pa
     return false;
 }
 
-std::optional<std::filesystem::path> ChooseClipFolder(HWND owner, const std::filesystem::path& current) {
+std::optional<std::filesystem::path> ChooseClipFolder(HWND owner, const std::filesystem::path& current, bool english) {
     ComPtr<IFileOpenDialog> dialog;
     auto hr = CoCreateInstance(__uuidof(FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
     DWORD options = 0;
     if (SUCCEEDED(hr)) hr = dialog->GetOptions(&options);
     if (SUCCEEDED(hr)) hr = dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-    if (SUCCEEDED(hr)) hr = dialog->SetTitle(L"Выберите папку для всех клипов");
+    if (SUCCEEDED(hr)) hr = dialog->SetTitle(english ? L"Choose a folder for all clips" : L"Выберите папку для всех клипов");
     ComPtr<IShellItem> initialFolder;
     if (SUCCEEDED(hr) && !current.empty() &&
         SUCCEEDED(SHCreateItemFromParsingName(current.c_str(), nullptr, IID_PPV_ARGS(&initialFolder)))) {

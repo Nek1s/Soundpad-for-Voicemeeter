@@ -4,12 +4,14 @@
 
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <stop_token>
 #include <thread>
 #include <vector>
 
@@ -23,12 +25,11 @@ std::vector<Output> VoicemeeterOutputs(std::vector<Output>* localOutputs);
 
 inline constexpr UINT audioErrorMessage = WM_APP + 1;
 inline constexpr UINT playbackChangedMessage = WM_APP + 8;
-inline constexpr unsigned maxClipFileSize = 12 * 1024 * 1024;
-inline constexpr unsigned maxClipSeconds = 30;
 inline constexpr unsigned maxClipVolume = 400;
 using ClipVolume = std::shared_ptr<std::atomic<unsigned>>;
 
-std::optional<unsigned> NormalizedVolume(const std::filesystem::path& path);
+uint64_t WavDuration(const std::filesystem::path& path);
+std::optional<unsigned> NormalizedVolume(const std::filesystem::path& path, std::stop_token stop = {});
 
 enum class RepeatMode { Layer, Stop };
 

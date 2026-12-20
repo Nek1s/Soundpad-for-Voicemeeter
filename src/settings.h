@@ -19,7 +19,7 @@ void RemoveLegacyShortcutStartup();
 std::wstring ReadTextSetting(const wchar_t* name);
 bool SaveTextSetting(const wchar_t* name, const std::wstring& value);
 std::filesystem::path LibraryFolder();
-std::optional<std::filesystem::path> ChooseClipFolder(HWND owner, const std::filesystem::path& current);
+std::optional<std::filesystem::path> ChooseClipFolder(HWND owner, const std::filesystem::path& current, bool english);
 std::vector<std::wstring> HotkeyProfiles();
 bool CreateHotkeyProfile(const std::wstring& name);
 std::optional<DWORD> ReadProfileHotkey(const std::wstring& profile, const std::filesystem::path& clip = {});

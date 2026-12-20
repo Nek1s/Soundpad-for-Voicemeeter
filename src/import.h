@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <stop_token>
 #include <vector>
 
 struct ImportResult {
@@ -12,5 +13,6 @@ struct ImportResult {
     unsigned failed = 0;
 };
 
-std::optional<std::vector<std::filesystem::path>> PickSoundFiles(HWND owner);
-ImportResult ImportSounds(const std::vector<std::filesystem::path>& files, const std::filesystem::path& folder);
+std::optional<std::vector<std::filesystem::path>> PickSoundFiles(HWND owner, bool english);
+ImportResult ImportSounds(const std::vector<std::filesystem::path>& files, const std::filesystem::path& folder,
+                          std::stop_token stop = {});
