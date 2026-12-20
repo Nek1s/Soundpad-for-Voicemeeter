@@ -1,0 +1,8 @@
+/VM Soundpad.exe
+/Sounds/
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.flac
+*.wma
