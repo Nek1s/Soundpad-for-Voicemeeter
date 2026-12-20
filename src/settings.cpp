@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "shortcut.h"
 
 #include <shobjidl.h>
 #include <shlobj.h>
@@ -10,6 +11,7 @@ using Microsoft::WRL::ComPtr;
 namespace {
 constexpr auto runKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr auto runName = L"VM Soundpad";
+constexpr auto shortcutRunName = L"VM Soundpad Shortcut";
 constexpr auto profilesKey = L"Software\\VM Soundpad\\HotkeyProfiles";
 
 std::wstring ProfileKey(const std::wstring& profile) {
@@ -58,17 +60,25 @@ bool AutoStartEnabled() {
                         nullptr, nullptr, &size) == ERROR_SUCCESS;
 }
 
-bool SetAutoStart(bool enabled) {
+static bool SetRunEntry(const wchar_t* name, const wchar_t* argument, bool enabled) {
     if (!enabled) {
-        const auto error = RegDeleteKeyValueW(HKEY_CURRENT_USER, runKey, runName);
+        const auto error = RegDeleteKeyValueW(HKEY_CURRENT_USER, runKey, name);
         return error == ERROR_SUCCESS || error == ERROR_FILE_NOT_FOUND;
     }
     const auto executable = ExecutablePath();
     if (executable.empty()) return false;
-    const std::wstring command = L"\"" + executable.wstring() + L"\" --tray";
+    const std::wstring command = L"\"" + executable.wstring() + L"\" " + argument;
     if (command.size() > 260) return false;
-    return RegSetKeyValueW(HKEY_CURRENT_USER, runKey, runName, REG_SZ, command.c_str(),
+    return RegSetKeyValueW(HKEY_CURRENT_USER, runKey, name, REG_SZ, command.c_str(),
                            static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+bool SetAutoStart(bool enabled) {
+    return SetRunEntry(runName, L"--tray", enabled);
+}
+
+bool SetShortcutAutoStart(bool enabled) {
+    return SetRunEntry(shortcutRunName, shortcutArgument, enabled);
 }
 
 std::wstring ReadTextSetting(const wchar_t* name) {

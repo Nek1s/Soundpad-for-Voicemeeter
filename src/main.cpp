@@ -2,6 +2,7 @@
 #include "import.h"
 #include "remote.h"
 #include "settings.h"
+#include "shortcut.h"
 
 #include <commctrl.h>
 #include <shellapi.h>
@@ -14,7 +15,6 @@
 #include <utility>
 
 namespace {
-constexpr auto className = L"VMSoundpad";
 constexpr UINT trayMessage = WM_APP + 2;
 constexpr UINT normalizationMessage = WM_APP + 3;
 constexpr UINT firstRunMessage = WM_APP + 4;
@@ -32,7 +32,7 @@ enum Control : int {
     autoStart, hotkeyTarget, hotkeyEditor, saveHotkey, clearHotkey,
     searchClips, filterFavorites, favoriteClip, normalizeClip, repeatAction, chooseFolder,
     profilePicker = 37, newProfile, previewClip, previewPicker, editSelectedHotkey, profileNameInput,
-    routeA2, routeA3, routeA4, routeA5, routeB2, routeB3
+    routeA2, routeA3, routeA4, routeA5, routeB2, routeB3, openFolder
 };
 
 struct Bus {
@@ -142,6 +142,7 @@ public:
         SendMessageW(search_, EM_SETLIMITTEXT, 255, 0);
         addButton_ = Button(L"Добавить звуки…", 334, 83, 133, addSounds);
         favoritesOnly_ = Button(L"Только избранное", 28, 117, 185, filterFavorites, BS_AUTOCHECKBOX);
+        Button(L"Открыть папку", 215, 116, 132, openFolder);
         Button(L"Обновить", 355, 116, 112, refresh);
         list_ = Add(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT |
                     WS_TABSTOP, 28, 149, 439, 292, clipList);
@@ -183,36 +184,31 @@ public:
         std::wcscpy(tray_.szTip, L"VM Soundpad");
         AddTray();
         mixerShortcutEnabled_ = ReadSetting(settingsKey, L"MixerShortcutEnabled").value_or(0) != 0;
+        if (mixerShortcutEnabled_) {
+            SetShortcutAutoStart(true);
+            StartShortcutHost();
+        }
         repeat_ = ReadSetting(settingsKey, L"StopOnRepeat").value_or(0) ? RepeatMode::Stop : RepeatMode::Layer;
         activeProfile_ = ReadTextSetting(L"HotkeyProfile");
         PopulateProfiles();
         Reload();
-        ScheduleMixerTimer();
         if (NeedsFolder()) ToggleSettings();
     }
 
     ~App() {
         if (normalizer_.joinable()) normalizer_.join();
         if (importer_.joinable()) importer_.join();
-        if (mixerShortcutAdded_) remote_.SetMixerButton(false, window_, trayOpen);
         Shell_NotifyIconW(NIM_DELETE, &tray_);
         if (uiFont_) DeleteObject(uiFont_);
         if (titleFont_) DeleteObject(titleFont_);
     }
 
     void Visible(bool visible) {
-        mixerVisible_ = visible && !settingsOpen_;
-        if (mixerVisible_) SyncMixer();
-        ScheduleMixerTimer();
-    }
-
-    void MixerTimer() {
-        if (mixerVisible_) {
+        if (visible && !settingsOpen_) {
             SyncMixer();
+            SetTimer(window_, mixerTimer, 750, nullptr);
         } else {
-            RefreshEdition();
-            SyncMixerShortcut();
-            if (!mixerShortcutEnabled_ && !mixerShortcutAdded_) ScheduleMixerTimer();
+            KillTimer(window_, mixerTimer);
         }
     }
 
@@ -281,6 +277,7 @@ public:
         }
         if (id == stop) Stop();
         if (id == refresh) Reload();
+        if (id == openFolder) OpenFolder();
         if (id == trayOpen) Show();
         if (id == showMixer && remote_.Edition() != 0) remote_.Write("Command.Show", 1.0f);
         for (size_t i = 0; i < std::size(buses); ++i) {
@@ -932,6 +929,15 @@ private:
         SetDefaultStatus();
     }
 
+    void OpenFolder() {
+        if (NeedsFolder()) ChangeFolder();
+        if (NeedsFolder()) return;
+        const auto result = ShellExecuteW(window_, L"open", folder_.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (reinterpret_cast<INT_PTR>(result) <= 32) {
+            SetWindowTextW(status_, L"Не удалось открыть папку. Проверьте путь библиотеки в настройках.");
+        }
+    }
+
     void SyncPreviewOutputs() {
         if (!previewOutput_) return;
         const auto saved = ReadTextSetting(L"PreviewOutput");
@@ -1042,24 +1048,11 @@ private:
         EnableWindow(playButton_, SelectedStrip() >= 0 && SelectedClip() < clips_.size());
     }
 
-    void ScheduleMixerTimer() {
-        if (mixerVisible_ || mixerShortcutEnabled_ || mixerShortcutAdded_) {
-            SetTimer(window_, mixerTimer, mixerVisible_ ? 750 : 2500, nullptr);
-        } else {
-            KillTimer(window_, mixerTimer);
-        }
-    }
-
     void SyncMixerShortcut() {
         const bool available = edition_ == 3 && remote_.SupportsMixerButton();
-        if (!available) mixerShortcutAdded_ = false;
-        if (available && mixerShortcutEnabled_ != mixerShortcutAdded_ &&
-            remote_.SetMixerButton(mixerShortcutEnabled_, window_, trayOpen)) {
-            mixerShortcutAdded_ = mixerShortcutEnabled_;
-        }
         EnableWindow(mixerShortcut_, available || mixerShortcutEnabled_);
         SetWindowTextW(mixerShortcut_, !mixerShortcutEnabled_ ? L"Добавить кнопку Soundpad в Voicemeeter"
-            : mixerShortcutAdded_ ? L"Убрать кнопку Soundpad из Voicemeeter" : L"Отменить добавление кнопки");
+            : ShortcutRegistered() ? L"Убрать кнопку Soundpad из Voicemeeter" : L"Отменить добавление кнопки");
     }
 
     void ToggleMixerShortcut() {
@@ -1067,18 +1060,26 @@ private:
         const bool enabled = !mixerShortcutEnabled_;
         if (enabled && (edition_ != 3 || !remote_.SupportsMixerButton())) return;
         if (enabled &&
-            MessageBoxW(window_, L"Добавить кнопку Soundpad во второй слот над FX в Voicemeeter Potato?",
+            MessageBoxW(window_, L"Занять второй слот над FX в Voicemeeter Potato? "
+                        L"Лёгкий помощник будет запускаться при входе в Windows и открывать Soundpad кнопкой микшера.",
                         L"VM Soundpad", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
         if (!SaveSetting(settingsKey, L"MixerShortcutEnabled", enabled)) {
             SetWindowTextW(status_, L"Не удалось сохранить настройку кнопки Voicemeeter.");
             return;
         }
         mixerShortcutEnabled_ = enabled;
+        const bool startupSaved = SetShortcutAutoStart(enabled);
+        if (enabled) {
+            const bool started = StartShortcutHost();
+            SetWindowTextW(status_, !started ? L"Не удалось запустить помощник. Повторите запуск Soundpad."
+                : startupSaved ? L"Кнопка Voicemeeter сможет запускать Soundpad после выхода."
+                               : L"Кнопка включена на эту сессию. Windows не сохранила автозапуск помощника.");
+        } else {
+            StopShortcutHost();
+            SetWindowTextW(status_, startupSaved ? L"Кнопка Voicemeeter и её автозапуск отключены."
+                                                : L"Кнопка Voicemeeter отключена. Не удалось удалить запись автозагрузки.");
+        }
         SyncMixerShortcut();
-        ScheduleMixerTimer();
-        SetWindowTextW(status_, mixerShortcutAdded_ != enabled ? L"Настройка сохранена. Ожидается ответ Voicemeeter."
-            : enabled ? L"Кнопка появится в Voicemeeter и восстановится при следующем запуске Soundpad."
-                      : L"Автоматическое добавление кнопки отключено.");
     }
 
     void SetDefaultStatus() {
@@ -1142,9 +1143,7 @@ private:
     bool trayAdded_ = false;
     long edition_ = 0;
     Binding stopBinding_;
-    bool mixerShortcutAdded_ = false;
     bool mixerShortcutEnabled_ = false;
-    bool mixerVisible_ = false;
     bool settingsOpen_ = false;
     bool folderScanFailed_ = false;
     RepeatMode repeat_ = RepeatMode::Layer;
@@ -1215,7 +1214,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
                 return 0;
             case WM_HOTKEY: app->Hotkey(static_cast<int>(wparam), lparam); return 0;
             case WM_HSCROLL: app->VolumeScroll(reinterpret_cast<HWND>(lparam), LOWORD(wparam)); return 0;
-            case WM_TIMER: app->MixerTimer(); return 0;
+            case WM_TIMER: app->SyncMixer(); return 0;
             case WM_SHOWWINDOW: app->Visible(wparam != 0); break;
             case WM_SIZE:
                 app->Visible(wparam != SIZE_MINIMIZED && IsWindowVisible(window));
@@ -1232,6 +1231,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             case normalizationMessage: app->FinishNormalization(static_cast<unsigned>(wparam)); return 0;
             case firstRunMessage: app->FirstRun(); return 0;
             case importMessage: app->FinishImport(); return 0;
+            case shortcutChangedMessage: app->SyncMixer(); return 0;
+            case shortcutOpenMessage: app->Show(); return 0;
             case WM_DESTROY:
                 SetWindowLongPtrW(window, GWLP_USERDATA, 0);
                 delete app;
@@ -1244,12 +1245,10 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCommand) {
+    if (std::wcscmp(commandLine, shortcutArgument) == 0) return RunShortcutHost(instance);
     const bool startHidden = std::wcscmp(commandLine, L"--tray") == 0;
-    if (const auto running = FindWindowW(className, nullptr)) {
-        if (!startHidden) {
-            ShowWindow(running, SW_RESTORE);
-            SetForegroundWindow(running);
-        }
+    if (const auto running = FindWindowW(soundpadWindowClass, nullptr)) {
+        if (!startHidden) PostMessageW(running, shortcutOpenMessage, 0, 0);
         return 0;
     }
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
@@ -1261,13 +1260,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCo
     wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
-    wc.lpszClassName = className;
+    wc.lpszClassName = soundpadWindowClass;
     RegisterClassW(&wc);
     constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     constexpr DWORD extendedStyle = WS_EX_CONTROLPARENT;
     RECT rect{0, 0, windowWidth, windowHeight};
     AdjustWindowRectEx(&rect, style, FALSE, extendedStyle);
-    const auto window = CreateWindowExW(extendedStyle, className, L"VM Soundpad", style,
+    const auto window = CreateWindowExW(extendedStyle, soundpadWindowClass, L"VM Soundpad", style,
                                         CW_USEDEFAULT, CW_USEDEFAULT, rect.right - rect.left,
                                         rect.bottom - rect.top, nullptr, nullptr, instance, nullptr);
     if (window) {

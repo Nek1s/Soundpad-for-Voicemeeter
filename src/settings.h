@@ -15,6 +15,7 @@ std::optional<DWORD> ReadSetting(const wchar_t* key, const wchar_t* name);
 bool SaveSetting(const wchar_t* key, const wchar_t* name, DWORD value);
 bool AutoStartEnabled();
 bool SetAutoStart(bool enabled);
+bool SetShortcutAutoStart(bool enabled);
 std::wstring ReadTextSetting(const wchar_t* name);
 bool SaveTextSetting(const wchar_t* name, const std::wstring& value);
 std::filesystem::path LibraryFolder();
