@@ -2,7 +2,6 @@
 #include "import.h"
 #include "remote.h"
 #include "settings.h"
-#include "shortcut.h"
 
 #include <commctrl.h>
 #include <shellapi.h>
@@ -16,6 +15,9 @@
 #include <utility>
 
 namespace {
+constexpr auto soundpadWindowClass = L"VMSoundpad";
+constexpr auto legacyShortcutWindowClass = L"VMSoundpadShortcut";
+constexpr auto retiredShortcutArgument = L"--voicemeeter-shortcut";
 constexpr UINT trayMessage = WM_APP + 2;
 constexpr UINT normalizationMessage = WM_APP + 3;
 constexpr UINT firstRunMessage = WM_APP + 4;
@@ -217,10 +219,6 @@ public:
         std::wcscpy(tray_.szTip, L"VM Soundpad");
         AddTray();
         mixerShortcutEnabled_ = ReadSetting(settingsKey, L"MixerShortcutEnabled").value_or(0) != 0;
-        if (mixerShortcutEnabled_) {
-            SetShortcutAutoStart(true);
-            StartShortcutHost();
-        }
         repeat_ = ReadSetting(settingsKey, L"StopOnRepeat").value_or(0) ? RepeatMode::Stop : RepeatMode::Layer;
         activeProfile_ = ReadTextSetting(L"HotkeyProfile");
         PopulateProfiles();
@@ -233,6 +231,7 @@ public:
     ~App() {
         if (normalizer_.joinable()) normalizer_.join();
         if (importer_.joinable()) importer_.join();
+        if (mixerShortcutRegistered_) remote_.SetMixerButton(false, window_, trayOpen);
         Shell_NotifyIconW(NIM_DELETE, &tray_);
         if (uiFont_) DeleteObject(uiFont_);
         if (titleFont_) DeleteObject(titleFont_);
@@ -243,7 +242,7 @@ public:
         if (mixerPolling_ == poll) return;
         mixerPolling_ = poll;
         if (poll) {
-            SyncMixer();
+            SyncMixer(true);
             SetTimer(window_, mixerTimer, 750, nullptr);
         } else {
             KillTimer(window_, mixerTimer);
@@ -534,7 +533,7 @@ public:
         SetWindowTextW(status_, text.c_str());
     }
 
-    void SyncMixer() {
+    void SyncMixer(bool refreshShortcut = false) {
         RefreshEdition();
         const int strip = SelectedStrip();
         float gain = 0;
@@ -558,7 +557,7 @@ public:
         SyncCheck(muted_, strip, "Mute");
         SyncRouteSummary();
         EnableWindow(mixerButton_, edition_ != 0);
-        SyncMixerShortcut();
+        SyncMixerShortcut(refreshShortcut);
         UpdatePlayButton();
     }
 
@@ -649,7 +648,7 @@ private:
         SendMessageW(output_, CB_SETCURSEL, selected, 0);
 
         ReloadClips();
-        SyncMixer();
+        SyncMixer(true);
         SetDefaultStatus();
     }
 
@@ -1033,7 +1032,7 @@ private:
             Button_SetCheck(autoStart_, AutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED);
             SyncHotkeyEditor();
             RefreshEdition();
-            SyncMixerShortcut();
+            SyncMixerShortcut(true);
         } else if (GetFocus() && !IsWindowVisible(GetFocus())) {
             SetFocus(GetDlgItem(window_, settingsButton));
         }
@@ -1353,14 +1352,23 @@ private:
         EnableWindow(playButton_, SelectedStrip() >= 0 && SelectedClip() < clips_.size());
     }
 
-    void SyncMixerShortcut() {
-        if (!mixerShortcut_) return;
+    void SyncMixerShortcut(bool refreshRegistration = false) {
+        if (!mixerShortcut_ && !mixerShortcutEnabled_ && !mixerShortcutRegistered_) return;
         const bool available = edition_ == 3 && remote_.SupportsMixerButton();
-        const bool registered = mixerShortcutEnabled_ && ShortcutRegistered();
+        if (!available) {
+            mixerShortcutRegistered_ = false;
+        } else if ((mixerShortcutEnabled_ != mixerShortcutRegistered_ ||
+                    (refreshRegistration && mixerShortcutEnabled_)) &&
+                   !FindWindowW(legacyShortcutWindowClass, nullptr)) {
+            if (remote_.SetMixerButton(mixerShortcutEnabled_, window_, trayOpen)) {
+                mixerShortcutRegistered_ = mixerShortcutEnabled_;
+            }
+        }
+        if (!mixerShortcut_) return;
         EnableWindow(mixerShortcut_, available || mixerShortcutEnabled_);
         SetWindowTextW(mixerShortcut_, !mixerShortcutEnabled_ ? L"Добавить кнопку Soundpad в Voicemeeter"
-            : registered ? L"Убрать кнопку Soundpad из Voicemeeter" : L"Отменить добавление кнопки");
-        SetWindowTextW(shortcutStatus_, registered ? L"Кнопка подключена к микшеру" :
+            : mixerShortcutRegistered_ ? L"Убрать кнопку Soundpad из Voicemeeter" : L"Отменить добавление кнопки");
+        SetWindowTextW(shortcutStatus_, mixerShortcutRegistered_ ? L"Кнопка доступна, пока Soundpad запущен" :
             mixerShortcutEnabled_ ? L"Ожидается подключение к Potato" :
             available ? L"Кнопка выключена" : L"Доступно в Voicemeeter Potato 3.1.2.9+");
     }
@@ -1371,25 +1379,17 @@ private:
         if (enabled && (edition_ != 3 || !remote_.SupportsMixerButton())) return;
         if (enabled &&
             MessageBoxW(window_, L"Занять второй слот над FX в Voicemeeter Potato? "
-                        L"Лёгкий помощник будет запускаться при входе в Windows и открывать Soundpad кнопкой микшера.",
+                        L"Кнопка открывает Soundpad, пока панель запущена или свёрнута в трей.",
                         L"VM Soundpad", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
         if (!SaveSetting(settingsKey, L"MixerShortcutEnabled", enabled)) {
             SetWindowTextW(status_, L"Не удалось сохранить настройку кнопки Voicemeeter.");
             return;
         }
         mixerShortcutEnabled_ = enabled;
-        const bool startupSaved = SetShortcutAutoStart(enabled);
-        if (enabled) {
-            const bool started = StartShortcutHost();
-            SetWindowTextW(status_, !started ? L"Не удалось запустить помощник. Повторите запуск Soundpad."
-                : startupSaved ? L"Кнопка Voicemeeter сможет запускать Soundpad после выхода."
-                               : L"Кнопка включена на эту сессию. Windows не сохранила автозапуск помощника.");
-        } else {
-            StopShortcutHost();
-            SetWindowTextW(status_, startupSaved ? L"Кнопка Voicemeeter и её автозапуск отключены."
-                                                : L"Кнопка Voicemeeter отключена. Не удалось удалить запись автозагрузки.");
-        }
         SyncMixerShortcut();
+        SetWindowTextW(status_, mixerShortcutRegistered_ != enabled ? L"Настройка сохранена. Проверьте подключение к Voicemeeter."
+            : enabled ? L"Кнопка Voicemeeter открывает запущенный Soundpad."
+                      : L"Кнопка Soundpad в Voicemeeter отключена.");
     }
 
     void SetDefaultStatus() {
@@ -1454,6 +1454,7 @@ private:
     long edition_ = 0;
     Binding stopBinding_;
     bool mixerShortcutEnabled_ = false;
+    bool mixerShortcutRegistered_ = false;
     bool settingsOpen_ = false;
     bool folderScanFailed_ = false;
     bool mixerPolling_ = false;
@@ -1567,8 +1568,6 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             case normalizationMessage: app->FinishNormalization(static_cast<unsigned>(wparam)); return 0;
             case firstRunMessage: app->FirstRun(); return 0;
             case importMessage: app->FinishImport(); return 0;
-            case shortcutChangedMessage: app->SyncMixer(); return 0;
-            case shortcutOpenMessage: app->Show(); return 0;
             case refreshRenamedMessage: app->RefreshRenamed(); return 0;
             case WM_DESTROY:
                 SetWindowLongPtrW(window, GWLP_USERDATA, 0);
@@ -1582,10 +1581,14 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR commandLine, int showCommand) {
-    if (std::wcscmp(commandLine, shortcutArgument) == 0) return RunShortcutHost(instance);
+    RemoveLegacyShortcutStartup();
+    if (const auto helper = FindWindowW(legacyShortcutWindowClass, nullptr)) {
+        SendMessageTimeoutW(helper, WM_CLOSE, 0, 0, SMTO_ABORTIFHUNG, 500, nullptr);
+    }
+    if (std::wcscmp(commandLine, retiredShortcutArgument) == 0) return 0;
     const bool startHidden = std::wcscmp(commandLine, L"--tray") == 0;
     if (const auto running = FindWindowW(soundpadWindowClass, nullptr)) {
-        if (!startHidden) PostMessageW(running, shortcutOpenMessage, 0, 0);
+        if (!startHidden) PostMessageW(running, WM_COMMAND, trayOpen, 0);
         return 0;
     }
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
