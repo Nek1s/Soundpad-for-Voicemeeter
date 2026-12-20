@@ -1,4 +1,5 @@
 #include "audio.h"
+#include "import.h"
 #include "remote.h"
 #include "settings.h"
 
@@ -7,6 +8,7 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cwchar>
 #include <utility>
@@ -16,19 +18,34 @@ constexpr auto className = L"VMSoundpad";
 constexpr UINT trayMessage = WM_APP + 2;
 constexpr UINT normalizationMessage = WM_APP + 3;
 constexpr UINT firstRunMessage = WM_APP + 4;
+constexpr UINT importMessage = WM_APP + 5;
 constexpr UINT_PTR mixerTimer = 1;
 constexpr int firstHotkey = 100;
 constexpr int stopHotkey = 98;
 constexpr size_t lastHotkeyRow = (0xbfff - firstHotkey - 1) / 2;
 constexpr int windowWidth = 840;
-constexpr int windowHeight = 502;
+constexpr int windowHeight = 516;
 
 enum Control : int {
     outputPicker = 10, refresh, clipList, play, stop, showMixer, routeA1, routeB1, mute,
     trayOpen, trayExit, mixerShortcut, addSounds, volumeSlider, settingsButton,
     autoStart, hotkeyTarget, hotkeyEditor, saveHotkey, clearHotkey,
     searchClips, filterFavorites, favoriteClip, normalizeClip, repeatAction, chooseFolder,
-    profilePicker = 37, newProfile, previewClip, previewPicker, editSelectedHotkey, profileNameInput
+    profilePicker = 37, newProfile, previewClip, previewPicker, editSelectedHotkey, profileNameInput,
+    routeA2, routeA3, routeA4, routeA5, routeB2, routeB3
+};
+
+struct Bus {
+    const char* parameter;
+    const wchar_t* label;
+    int control;
+    long edition;
+};
+
+constexpr Bus buses[]{
+    {"A1", L"A1", routeA1, 1}, {"A2", L"A2", routeA2, 2}, {"A3", L"A3", routeA3, 2},
+    {"A4", L"A4", routeA4, 3}, {"A5", L"A5", routeA5, 3},
+    {"B1", L"B1", routeB1, 1}, {"B2", L"B2", routeB2, 2}, {"B3", L"B3", routeB3, 3}
 };
 
 struct Binding {
@@ -114,7 +131,7 @@ public:
         profilesPicker_ = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
                               526, 17, 166, 180, profilePicker);
         Button(L"Настройки", 708, 16, 112, settingsButton);
-        status_ = Label(L"", 20, 465, 795, 32);
+        status_ = Label(L"", 20, 477, 795, 33);
 
         pageControls_ = &libraryControls_;
         Add(L"BUTTON", L"Библиотека", BS_GROUPBOX, 16, 57, 463, 397);
@@ -123,7 +140,7 @@ public:
                       28, 85, 298, 25, searchClips);
         SendMessageW(search_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Поиск по названию"));
         SendMessageW(search_, EM_SETLIMITTEXT, 255, 0);
-        Button(L"Добавить WAV…", 334, 83, 133, addSounds);
+        addButton_ = Button(L"Добавить звуки…", 334, 83, 133, addSounds);
         favoritesOnly_ = Button(L"Только избранное", 28, 117, 185, filterFavorites, BS_AUTOCHECKBOX);
         Button(L"Обновить", 355, 116, 112, refresh);
         list_ = Add(L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT |
@@ -141,15 +158,20 @@ public:
         SendMessageW(volume_, TBM_SETPAGESIZE, 0, 10);
         favorite_ = Button(L"В избранном", 505, 235, 144, favoriteClip, BS_AUTOCHECKBOX);
         normalize_ = Button(L"Выровнять", 663, 235, 143, normalizeClip);
-        Add(L"BUTTON", L"Маршрут Voicemeeter", BS_GROUPBOX, 491, 296, 331, 158);
+        Add(L"BUTTON", L"Маршрут Voicemeeter", BS_GROUPBOX, 491, 296, 331, 172);
         output_ = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
                       505, 318, 302, 170, outputPicker);
-        mixerStatus_ = Label(L"", 505, 347, 302, 34);
-        a1_ = Button(L"A1", 505, 382, 50, routeA1, BS_AUTOCHECKBOX);
-        b1_ = Button(L"B1", 563, 382, 50, routeB1, BS_AUTOCHECKBOX);
-        muted_ = Button(L"Без звука", 621, 382, 98, mute, BS_AUTOCHECKBOX);
-        mixerButton_ = Button(L"Микшер", 724, 382, 82, showMixer);
-        mixerShortcut_ = Button(L"Кнопка Soundpad в Potato", 505, 414, 301, mixerShortcut);
+        mixerStatus_ = Label(L"", 505, 347, 302, 30);
+        for (size_t i = 0; i < std::size(buses); ++i) {
+            const auto& bus = buses[i];
+            const bool outputA = i < 5;
+            const auto column = static_cast<int>(outputA ? i : i - 5);
+            busControls_[i] = Button(bus.label, 505 + column * 43, outputA ? 375 : 400,
+                                     43, bus.control, BS_AUTOCHECKBOX);
+        }
+        muted_ = Button(L"Без звука", 638, 400, 88, mute, BS_AUTOCHECKBOX);
+        mixerButton_ = Button(L"Микшер", 729, 400, 77, showMixer);
+        mixerShortcut_ = Button(L"Добавить кнопку Soundpad в Voicemeeter", 505, 432, 301, mixerShortcut);
         pageControls_ = nullptr;
 
         tray_.cbSize = sizeof(tray_);
@@ -160,15 +182,18 @@ public:
         tray_.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
         std::wcscpy(tray_.szTip, L"VM Soundpad");
         AddTray();
+        mixerShortcutEnabled_ = ReadSetting(settingsKey, L"MixerShortcutEnabled").value_or(0) != 0;
         repeat_ = ReadSetting(settingsKey, L"StopOnRepeat").value_or(0) ? RepeatMode::Stop : RepeatMode::Layer;
         activeProfile_ = ReadTextSetting(L"HotkeyProfile");
         PopulateProfiles();
         Reload();
+        ScheduleMixerTimer();
         if (NeedsFolder()) ToggleSettings();
     }
 
     ~App() {
         if (normalizer_.joinable()) normalizer_.join();
+        if (importer_.joinable()) importer_.join();
         if (mixerShortcutAdded_) remote_.SetMixerButton(false, window_, trayOpen);
         Shell_NotifyIconW(NIM_DELETE, &tray_);
         if (uiFont_) DeleteObject(uiFont_);
@@ -176,11 +201,18 @@ public:
     }
 
     void Visible(bool visible) {
-        if (visible && !settingsOpen_) {
+        mixerVisible_ = visible && !settingsOpen_;
+        if (mixerVisible_) SyncMixer();
+        ScheduleMixerTimer();
+    }
+
+    void MixerTimer() {
+        if (mixerVisible_) {
             SyncMixer();
-            SetTimer(window_, mixerTimer, 750, nullptr);
         } else {
-            KillTimer(window_, mixerTimer);
+            RefreshEdition();
+            SyncMixerShortcut();
+            if (!mixerShortcutEnabled_ && !mixerShortcutAdded_) ScheduleMixerTimer();
         }
     }
 
@@ -251,8 +283,9 @@ public:
         if (id == refresh) Reload();
         if (id == trayOpen) Show();
         if (id == showMixer && remote_.Edition() != 0) remote_.Write("Command.Show", 1.0f);
-        if (id == routeA1) SetMixerValue(a1_, "A1");
-        if (id == routeB1) SetMixerValue(b1_, "B1");
+        for (size_t i = 0; i < std::size(buses); ++i) {
+            if (id == buses[i].control) SetMixerValue(busControls_[i], buses[i].parameter, buses[i].edition);
+        }
         if (id == mute) SetMixerValue(muted_, "Mute");
         if (id == mixerShortcut) ToggleMixerShortcut();
         if (id == addSounds) AddSounds();
@@ -327,6 +360,18 @@ public:
         SetWindowTextW(status_, (L"Громкость выровнена до " + std::to_wstring(gain) + L"%.").c_str());
     }
 
+    void FinishImport() {
+        if (!importer_.joinable()) return;
+        importer_.join();
+        EnableWindow(addButton_, TRUE);
+        if (importResult_.added) ReloadClips();
+        std::wstring text = L"Добавлено: " + std::to_wstring(importResult_.added);
+        if (importResult_.duplicates) text += L" · Уже есть: " + std::to_wstring(importResult_.duplicates);
+        if (importResult_.failed) text += L" · Не добавлено: " + std::to_wstring(importResult_.failed) +
+            L" (декодер, формат или лимит 30 с)";
+        SetWindowTextW(status_, text.c_str());
+    }
+
     void SyncMixer() {
         RefreshEdition();
         const int strip = SelectedStrip();
@@ -344,14 +389,13 @@ public:
             std::wcscpy(label, L"Выберите доступный вход для этой редакции Voicemeeter.");
         }
         SetWindowTextW(mixerStatus_, label);
-        SyncCheck(a1_, strip, "A1");
-        SyncCheck(b1_, strip, "B1");
+        for (size_t i = 0; i < std::size(buses); ++i) {
+            const auto& bus = buses[i];
+            SyncCheck(busControls_[i], edition_ >= bus.edition ? strip : -1, bus.parameter);
+        }
         SyncCheck(muted_, strip, "Mute");
         EnableWindow(mixerButton_, edition_ != 0);
-        if (!edition_) mixerShortcutAdded_ = false;
-        EnableWindow(mixerShortcut_, edition_ == 3 && remote_.SupportsMixerButton());
-        SetWindowTextW(mixerShortcut_, mixerShortcutAdded_
-                       ? L"Убрать кнопку из Potato" : L"Кнопка Soundpad в Potato");
+        SyncMixerShortcut();
         UpdatePlayButton();
     }
 
@@ -781,15 +825,30 @@ private:
     }
 
     void AddSounds() {
+        if (importer_.joinable()) return;
         if (NeedsFolder()) ChangeFolder();
         if (NeedsFolder()) return;
-        const auto result = ImportSounds(window_, folder_);
-        if (!result) return;
-        if (result->added) ReloadClips();
-        std::wstring text = L"Добавлено: " + std::to_wstring(result->added);
-        if (result->duplicates) text += L" · Уже есть: " + std::to_wstring(result->duplicates);
-        if (result->failed) text += L" · Не удалось добавить: " + std::to_wstring(result->failed);
-        SetWindowTextW(status_, text.c_str());
+        auto files = PickSoundFiles(window_);
+        if (!files) return;
+        if (files->empty()) {
+            SetWindowTextW(status_, L"Не удалось получить выбранные аудиофайлы.");
+            return;
+        }
+        try {
+            importer_ = std::thread([this, files = std::move(*files), folder = folder_] {
+                try {
+                    importResult_ = ImportSounds(files, folder);
+                } catch (...) {
+                    importResult_ = {0, 0, static_cast<unsigned>(files.size())};
+                }
+                PostMessageW(window_, importMessage, 0, 0);
+            });
+        } catch (const std::system_error&) {
+            SetWindowTextW(status_, L"Не удалось запустить импорт звуков.");
+            return;
+        }
+        EnableWindow(addButton_, FALSE);
+        SetWindowTextW(status_, L"Импорт звуков…");
     }
 
     void ChangeFavorite() {
@@ -848,6 +907,10 @@ private:
     }
 
     void ChangeFolder() {
+        if (importer_.joinable()) {
+            SetWindowTextW(status_, L"Смена папки доступна после завершения импорта.");
+            return;
+        }
         const bool first = NeedsFolder();
         const auto chosen = ChooseClipFolder(window_, first ? executableFolder_ : folder_);
         if (!chosen) return;
@@ -911,9 +974,11 @@ private:
             float value = 0;
             return remote_.Read(Parameter(strip, name).c_str(), value) && (value != 0.0f) == expected;
         };
-        if (!matches("A1", true) || !matches("Mute", false) || !matches("B1", false)) return false;
-        if (edition_ >= 2 && (!matches("A2", false) || !matches("A3", false) || !matches("B2", false))) return false;
-        return edition_ < 3 || (matches("A4", false) && matches("A5", false) && matches("B3", false));
+        if (!matches("Mute", false)) return false;
+        for (const auto& bus : buses) {
+            if (edition_ >= bus.edition && !matches(bus.parameter, bus.control == routeA1)) return false;
+        }
+        return true;
     }
 
     void Preview() {
@@ -961,11 +1026,13 @@ private:
         EnableWindow(control, ok);
     }
 
-    void SetMixerValue(HWND control, const char* suffix) {
+    void SetMixerValue(HWND control, const char* suffix, long requiredEdition = 1) {
+        const auto* before = SelectedOutput();
         const auto value = Button_GetCheck(control) == BST_CHECKED ? 1.0f : 0.0f;
         RefreshEdition();
         const auto strip = SelectedStrip();
-        if (strip < 0 || !remote_.Write(Parameter(strip, suffix).c_str(), value)) {
+        if (before != SelectedOutput() || strip < 0 || edition_ < requiredEdition ||
+            !remote_.Write(Parameter(strip, suffix).c_str(), value)) {
             SyncMixer();
             SetWindowTextW(status_, L"Voicemeeter не принял команду.");
         }
@@ -975,24 +1042,50 @@ private:
         EnableWindow(playButton_, SelectedStrip() >= 0 && SelectedClip() < clips_.size());
     }
 
+    void ScheduleMixerTimer() {
+        if (mixerVisible_ || mixerShortcutEnabled_ || mixerShortcutAdded_) {
+            SetTimer(window_, mixerTimer, mixerVisible_ ? 750 : 2500, nullptr);
+        } else {
+            KillTimer(window_, mixerTimer);
+        }
+    }
+
+    void SyncMixerShortcut() {
+        const bool available = edition_ == 3 && remote_.SupportsMixerButton();
+        if (!available) mixerShortcutAdded_ = false;
+        if (available && mixerShortcutEnabled_ != mixerShortcutAdded_ &&
+            remote_.SetMixerButton(mixerShortcutEnabled_, window_, trayOpen)) {
+            mixerShortcutAdded_ = mixerShortcutEnabled_;
+        }
+        EnableWindow(mixerShortcut_, available || mixerShortcutEnabled_);
+        SetWindowTextW(mixerShortcut_, !mixerShortcutEnabled_ ? L"Добавить кнопку Soundpad в Voicemeeter"
+            : mixerShortcutAdded_ ? L"Убрать кнопку Soundpad из Voicemeeter" : L"Отменить добавление кнопки");
+    }
+
     void ToggleMixerShortcut() {
-        if (remote_.Edition() != 3) return;
-        if (!mixerShortcutAdded_ &&
+        RefreshEdition();
+        const bool enabled = !mixerShortcutEnabled_;
+        if (enabled && (edition_ != 3 || !remote_.SupportsMixerButton())) return;
+        if (enabled &&
             MessageBoxW(window_, L"Добавить кнопку Soundpad во второй слот над FX в Voicemeeter Potato?",
                         L"VM Soundpad", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
-        if (remote_.SetMixerButton(!mixerShortcutAdded_, window_, trayOpen)) {
-            mixerShortcutAdded_ = !mixerShortcutAdded_;
-            SyncMixer();
-        } else {
-            SetWindowTextW(status_, L"Voicemeeter не подтвердил изменение кнопки.");
+        if (!SaveSetting(settingsKey, L"MixerShortcutEnabled", enabled)) {
+            SetWindowTextW(status_, L"Не удалось сохранить настройку кнопки Voicemeeter.");
+            return;
         }
+        mixerShortcutEnabled_ = enabled;
+        SyncMixerShortcut();
+        ScheduleMixerTimer();
+        SetWindowTextW(status_, mixerShortcutAdded_ != enabled ? L"Настройка сохранена. Ожидается ответ Voicemeeter."
+            : enabled ? L"Кнопка появится в Voicemeeter и восстановится при следующем запуске Soundpad."
+                      : L"Автоматическое добавление кнопки отключено.");
     }
 
     void SetDefaultStatus() {
         const auto* output = SelectedOutput();
         if (NeedsFolder()) SetWindowTextW(status_, L"Для начала выберите папку библиотеки в настройках.");
         else if (folderScanFailed_) SetWindowTextW(status_, L"Не удалось прочитать папку звуков. Проверьте путь в настройках.");
-        else if (clips_.empty()) SetWindowTextW(status_, L"Нажмите «Добавить WAV…», чтобы заполнить список.");
+        else if (clips_.empty()) SetWindowTextW(status_, L"Нажмите «Добавить звуки…», чтобы заполнить список.");
         else if (visibleClips_.empty()) SetWindowTextW(status_, L"Нет звуков по этому фильтру.");
         else if (!output) SetWindowTextW(status_, L"В Windows нет доступного входа Voicemeeter.");
         else if (output->input == 0) SetWindowTextW(status_, L"Основной вход может быть общим с системным звуком.");
@@ -1050,10 +1143,14 @@ private:
     long edition_ = 0;
     Binding stopBinding_;
     bool mixerShortcutAdded_ = false;
+    bool mixerShortcutEnabled_ = false;
+    bool mixerVisible_ = false;
     bool settingsOpen_ = false;
     bool folderScanFailed_ = false;
     RepeatMode repeat_ = RepeatMode::Layer;
     std::thread normalizer_;
+    std::thread importer_;
+    ImportResult importResult_{};
     ClipVolume normalizingVolume_;
     unsigned normalizingGain_ = 100;
     std::vector<Output> outputs_;
@@ -1073,8 +1170,8 @@ private:
     HWND favoritesOnly_ = nullptr;
     HWND favorite_ = nullptr;
     HWND normalize_ = nullptr;
-    HWND a1_ = nullptr;
-    HWND b1_ = nullptr;
+    HWND addButton_ = nullptr;
+    std::array<HWND, std::size(buses)> busControls_{};
     HWND muted_ = nullptr;
     HWND mixerButton_ = nullptr;
     HWND mixerShortcut_ = nullptr;
@@ -1118,7 +1215,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
                 return 0;
             case WM_HOTKEY: app->Hotkey(static_cast<int>(wparam), lparam); return 0;
             case WM_HSCROLL: app->VolumeScroll(reinterpret_cast<HWND>(lparam), LOWORD(wparam)); return 0;
-            case WM_TIMER: app->SyncMixer(); return 0;
+            case WM_TIMER: app->MixerTimer(); return 0;
             case WM_SHOWWINDOW: app->Visible(wparam != 0); break;
             case WM_SIZE:
                 app->Visible(wparam != SIZE_MINIMIZED && IsWindowVisible(window));
@@ -1134,6 +1231,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             case audioErrorMessage: app->AudioError(static_cast<unsigned>(wparam), lparam != 0); return 0;
             case normalizationMessage: app->FinishNormalization(static_cast<unsigned>(wparam)); return 0;
             case firstRunMessage: app->FirstRun(); return 0;
+            case importMessage: app->FinishImport(); return 0;
             case WM_DESTROY:
                 SetWindowLongPtrW(window, GWLP_USERDATA, 0);
                 delete app;

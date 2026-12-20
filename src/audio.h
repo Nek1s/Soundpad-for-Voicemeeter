@@ -22,6 +22,7 @@ std::vector<Output> VoicemeeterOutputs(std::vector<Output>* localOutputs);
 
 inline constexpr UINT audioErrorMessage = WM_APP + 1;
 inline constexpr unsigned maxClipFileSize = 12 * 1024 * 1024;
+inline constexpr unsigned maxClipSeconds = 30;
 inline constexpr unsigned maxClipVolume = 400;
 using ClipVolume = std::shared_ptr<std::atomic<unsigned>>;
 

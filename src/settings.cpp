@@ -1,5 +1,4 @@
 #include "settings.h"
-#include "audio.h"
 
 #include <shobjidl.h>
 #include <shlobj.h>
@@ -163,54 +162,4 @@ std::optional<std::filesystem::path> ChooseClipFolder(HWND owner, const std::fil
     const std::filesystem::path result(name);
     CoTaskMemFree(name);
     return result.lexically_normal();
-}
-
-std::optional<ImportResult> ImportSounds(HWND owner, const std::filesystem::path& folder) {
-    ImportResult result;
-    ComPtr<IFileOpenDialog> dialog;
-    auto hr = CoCreateInstance(__uuidof(FileOpenDialog), nullptr, CLSCTX_INPROC_SERVER,
-                               IID_PPV_ARGS(&dialog));
-    if (SUCCEEDED(hr)) {
-        DWORD options = 0;
-        hr = dialog->GetOptions(&options);
-        if (SUCCEEDED(hr)) hr = dialog->SetOptions(options | FOS_FORCEFILESYSTEM |
-                                                    FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST);
-        const COMDLG_FILTERSPEC wav{L"Звуки WAV", L"*.wav"};
-        if (SUCCEEDED(hr)) hr = dialog->SetFileTypes(1, &wav);
-        if (SUCCEEDED(hr)) hr = dialog->SetTitle(L"Добавить звуки");
-        if (SUCCEEDED(hr)) hr = dialog->Show(owner);
-    }
-    if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return std::nullopt;
-    ComPtr<IShellItemArray> items;
-    if (SUCCEEDED(hr)) hr = dialog->GetResults(&items);
-    DWORD count = 0;
-    if (SUCCEEDED(hr)) hr = items->GetCount(&count);
-    if (FAILED(hr) || folder.empty()) {
-        result.failed = 1;
-        return result;
-    }
-
-    for (DWORD i = 0; i < count; ++i) {
-        ComPtr<IShellItem> item;
-        PWSTR name = nullptr;
-        if (FAILED(items->GetItemAt(i, &item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &name))) {
-            ++result.failed;
-            continue;
-        }
-        const std::filesystem::path source(name);
-        CoTaskMemFree(name);
-        const auto destination = folder / source.filename();
-        std::error_code error;
-        const auto size = std::filesystem::file_size(source, error);
-        if (_wcsicmp(source.extension().c_str(), L".wav") != 0 || error || size < 12 || size > maxClipFileSize) {
-            ++result.failed;
-        } else if (std::filesystem::exists(destination, error)) {
-            ++result.duplicates;
-        } else if (std::filesystem::copy_file(source, destination, std::filesystem::copy_options::none, error)) {
-            ++result.added;
-        } else {
-            ++result.failed;
-        }
-    }
-    return result;
 }

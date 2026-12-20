@@ -20,7 +20,7 @@ if ([IO.Path]::GetFileNameWithoutExtension($Compiler) -eq 'zig') {
 }
 & $Compiler @compilerOptions '-std=c++20' '-Os' '-flto' '-static' '-s' '-pipe' '-Wall' '-Wextra' '-Wpedantic' `
     '-municode' '-DUNICODE' '-D_UNICODE' '-DNOMINMAX' `
-    $sources.FullName '-lole32' '-luuid' '-lshell32' '-ladvapi32' '-lgdi32' '-lcomctl32' '-o' $output
+    $sources.FullName '-lole32' '-luuid' '-lshell32' '-ladvapi32' '-lgdi32' '-lcomctl32' '-lmfuuid' '-o' $output
 if ($LASTEXITCODE -ne 0) {
     throw "Compilation failed ($LASTEXITCODE)."
 }

@@ -19,7 +19,6 @@ using Microsoft::WRL::ComPtr;
 namespace {
 constexpr unsigned sampleRate = 48000;
 constexpr size_t maxVoices = 8;
-constexpr DWORD maxSeconds = 30;
 constexpr PROPERTYKEY friendlyName = {
     {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
 constexpr PROPERTYKEY deviceDescription = {
@@ -108,7 +107,7 @@ std::shared_ptr<const Clip> ReadWav(const std::filesystem::path& path) {
     const unsigned stride = channels * 2;
     if (Read16(format + 12) != stride || dataSize % stride != 0) return {};
     const size_t frames = dataSize / stride;
-    if (frames == 0 || frames > rate * maxSeconds) return {};
+    if (frames == 0 || frames > rate * maxClipSeconds) return {};
 
     const size_t outputFrames = (uint64_t(frames) * sampleRate + rate - 1) / rate;
     auto clip = std::make_shared<Clip>(Clip{channels, std::vector<int16_t>(outputFrames * channels)});
