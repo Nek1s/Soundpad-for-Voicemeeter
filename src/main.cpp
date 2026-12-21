@@ -122,12 +122,6 @@ struct NormalizationTarget {
     unsigned gain = UINT_MAX;
 };
 
-struct NormalizationUndo {
-    ClipVolume volume;
-    uint64_t revision;
-    unsigned gain;
-};
-
 constexpr COLORREF categoryColors[][6]{
     {RGB(16, 93, 156), RGB(139, 57, 15), RGB(18, 105, 67), RGB(106, 57, 145), RGB(157, 44, 87), RGB(113, 84, 10)},
     {RGB(132, 198, 250), RGB(249, 166, 106), RGB(119, 219, 174), RGB(207, 172, 246), RGB(247, 150, 188), RGB(226, 198, 107)}
@@ -673,7 +667,6 @@ public:
         const bool cancelled = normalizer_.get_stop_token().stop_requested();
         normalizer_.join();
         auto targets = std::exchange(normalizationTargets_, {});
-        std::vector<NormalizationUndo> undo;
         size_t updated = 0;
         unsigned singleGain = 0;
         Caption singleStatus{L"Клип изменился за время анализа.", L"The clip changed during analysis."};
@@ -690,16 +683,16 @@ public:
                        !SaveClipSetting(clip->path, clip->extra, L"Volume", target.gain)) {
                 singleStatus = {L"Не удалось сохранить громкость звука.", L"Could not save the clip volume."};
             } else {
-                const auto previous = clip->volume->load(std::memory_order_relaxed);
-                if (previous != target.gain) {
-                    ApplyNormalizedGain(clip, target.gain);
-                    if (normalizationBatch_) undo.push_back({clip->volume, clip->volumeRevision, previous});
+                clip->volume->store(target.gain, std::memory_order_relaxed);
+                const auto index = static_cast<size_t>(clip - clips_.begin());
+                const auto visible = std::ranges::lower_bound(visibleClips_, index);
+                if (visible != visibleClips_.end() && *visible == index) {
+                    SetCell(static_cast<int>(visible - visibleClips_.begin()), 2, VolumeText(*clip));
                 }
                 singleGain = target.gain;
                 ++updated;
             }
         }
-        if (!undo.empty()) normalizationUndo_ = std::move(undo);
         const auto count = targets.size();
         SyncSelection();
         if (count == 1 && !cancelled) {
@@ -717,37 +710,6 @@ public:
                 Text({L" клипов.", L" clips."});
             SetWindowTextW(status_, message.c_str());
         }
-    }
-
-    void ApplyNormalizedGain(std::vector<Sound>::iterator clip, unsigned gain) {
-        ++clip->volumeRevision;
-        clip->volume->store(gain, std::memory_order_relaxed);
-        const auto index = static_cast<size_t>(clip - clips_.begin());
-        const auto visible = std::ranges::lower_bound(visibleClips_, index);
-        if (visible != visibleClips_.end() && *visible == index) {
-            SetCell(static_cast<int>(visible - visibleClips_.begin()), 2, VolumeText(*clip));
-        }
-    }
-
-    void UndoNormalization() {
-        if (normalizer_.joinable() || normalizationUndo_.empty()) return;
-        auto undo = std::exchange(normalizationUndo_, {});
-        std::ranges::sort(undo, {}, &NormalizationUndo::volume);
-        size_t restored = 0;
-        for (auto clip = clips_.begin(); clip != clips_.end(); ++clip) {
-            const auto entry = std::ranges::lower_bound(undo, clip->volume, {}, &NormalizationUndo::volume);
-            if (entry == undo.end() || entry->volume != clip->volume || entry->revision != clip->volumeRevision) continue;
-            if (SaveClipSetting(clip->path, clip->extra, L"Volume", entry->gain)) {
-                ApplyNormalizedGain(clip, entry->gain);
-                ++restored;
-            } else {
-                normalizationUndo_.push_back(*entry);
-            }
-        }
-        SyncSelection();
-        const auto text = Text({L"Восстановлена громкость у ", L"Restored volume for "}) + std::to_wstring(restored) +
-            Text({L" из ", L" of "}) + std::to_wstring(undo.size()) + Text({L" клипов.", L" clips."});
-        SetWindowTextW(status_, text.c_str());
     }
 
     void NormalizationProgress(size_t processed) {
@@ -1566,7 +1528,7 @@ private:
             return;
         }
         if (clips_.empty()) return;
-        constexpr UINT oneClip = 1, allClips = 2, undo = 3, firstCategory = 4;
+        constexpr UINT oneClip = 1, allClips = 2, firstCategory = 3;
         const auto row = SelectedClip();
         const auto menu = CreatePopupMenu();
         if (!menu) return;
@@ -1587,11 +1549,6 @@ private:
             }
         }
         AppendMenuW(menu, MF_STRING, allClips, Text({L"Вся библиотека", L"Entire library"}));
-        if (!normalizationUndo_.empty()) {
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu, MF_STRING, undo,
-                        Text({L"Отменить последнее пакетное выравнивание", L"Undo last batch normalization"}));
-        }
         RECT area{};
         GetWindowRect(normalize_, &area);
         const auto selected = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN,
@@ -1602,8 +1559,6 @@ private:
             if (clip < clips_.size()) StartNormalization(clip, {});
         } else if (selected == allClips) {
             StartNormalization(clips_.size(), {});
-        } else if (selected == undo) {
-            UndoNormalization();
         } else if (selected >= firstCategory && selected - firstCategory < categoryNames.size()) {
             StartNormalization(clips_.size(), categoryNames[selected - firstCategory]);
         }
@@ -1611,7 +1566,6 @@ private:
 
     void StartNormalization(size_t row, const std::wstring& category) {
         if (normalizer_.joinable()) return;
-        normalizationBatch_ = row >= clips_.size();
         for (size_t i = 0; i < clips_.size(); ++i) {
             const auto& clip = clips_[i];
             if (row < clips_.size() && i != row) continue;
@@ -1764,7 +1718,6 @@ private:
         }
         player_.Stop();
         folder_ = *chosen;
-        normalizationUndo_.clear();
         SyncFolderSetting();
         ReloadClips();
         if (hotkeyEdit_) SyncHotkeyEditor();
@@ -2054,8 +2007,6 @@ private:
     std::jthread importer_;
     ImportResult importResult_{};
     std::vector<NormalizationTarget> normalizationTargets_;
-    std::vector<NormalizationUndo> normalizationUndo_;
-    bool normalizationBatch_ = false;
     size_t normalizationDone_ = 0;
     std::vector<Output> outputs_;
     std::vector<Output> localOutputs_;

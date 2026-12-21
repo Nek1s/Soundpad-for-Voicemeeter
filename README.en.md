@@ -20,7 +20,7 @@ The button brings the running Soundpad window to the front, even from the tray. 
 
 | Measurement | Result |
 | --- | ---: |
-| x64 executable from current source, built with Zig 0.15.2 | **481 KiB** |
+| x64 executable from current source, built with Zig 0.15.2 | **473 KiB** |
 | Soundpad processes with the Potato button enabled | **1** |
 | Panel in the tray | **about 3.8 MiB** of private memory |
 | Panel CPU time during 5 seconds of tray idle | **No measurable change** |
@@ -46,7 +46,7 @@ Measurements were taken on Windows 11 with Voicemeeter Potato. The size of your 
 - **Add sounds** accepts WAV, MP3, M4A, AAC, FLAC, WMA, and MP4 with an audio track Windows can decode. WAV files are copied into the library. Other formats are saved as PCM WAV. The library reads the top-level folder and supports mono or stereo 16-bit PCM WAV at 8–96 kHz with no duration limit. WAV files above 4 GiB use RF64. Existing filenames are skipped.
 - **Search and favorites** make clips easier to find. **Ctrl+F** focuses search. The table shows clip names, hotkeys, volume, and duration. Soundpad remembers the window size, and global hotkeys work for clips hidden by a filter.
 - **Categories** appear by name with a color marker. Select one or more clips with **Ctrl**, **Shift**, or **Ctrl+A**, enter or choose a category, and click **Save**. Save an empty field to clear the category. The library filter works with search and favorites.
-- **Clip volume** can be adjusted during playback. **Reset** returns it to 100%. **Normalize audio…** can analyze the selected sound, a category, or the entire library. It processes one clip at a time and saves each clip's gain within a peak limit. The WAV files stay intact. **Cancel analysis** stops the batch and keeps the results for clips already analyzed. **Undo last batch normalization** restores previous levels and preserves later manual edits. Undo is available until you exit the app or change the library folder.
+- **Clip volume** can be adjusted during playback. **Reset** returns it to 100%. **Normalize audio…** can analyze the selected sound, a category, or the entire library. It processes one clip at a time and saves each clip's gain within a peak limit. The WAV files stay intact. **Cancel analysis** stops the running batch and keeps the results for clips already analyzed.
 - **Hotkey profiles** store separate bindings for clips and the stop-all action. The selector at the top applies the chosen profile immediately. Pressing a clip's hotkey again can stop it or layer another copy.
 - **Preview** plays the selected clip through the configured Windows output. **Stop preview** ends preview playback, and **Stop all** ends playback on both routes. If Voicemeeter has taken exclusive control of the headphones, use a separate mixer input routed only to A1.
 - **Start in the tray on sign-in** is available in Settings. Use `VM Soundpad.exe --tray` to launch directly into the tray.
