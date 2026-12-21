@@ -14,13 +14,13 @@ In **Voicemeeter Potato 3.1.2.9 or later**, use **Add Soundpad button to Voiceme
 
 ![The Soundpad button above Special FX in Voicemeeter Potato](docs/screenshots/voicemeeter-shortcut.png)
 
-The button brings the running Soundpad window to the front, even from the tray. **Exit** closes the single process and frees the slot. Soundpad restores the button on its next launch if the option is enabled. If you restart Potato while Soundpad is in the tray, open the panel to reconnect.
+The button brings the running Soundpad window to the front, even from the tray. **Exit** closes the single process and frees the slot. If Soundpad starts before Potato, it waits for the mixer and restores the button from the tray. If you restart Potato while Soundpad is already running, open the panel to reconnect.
 
 ## Size and resource use
 
 | Measurement | Result |
 | --- | ---: |
-| x64 executable from current source, built with Zig 0.15.2 | **462 KiB** |
+| x64 executable from current source, built with Zig 0.15.2 | **468.5 KiB** |
 | Soundpad processes with the Potato button enabled | **1** |
 | Panel in the tray | **about 3.8 MiB** of private memory |
 | Panel CPU time during 5 seconds of tray idle | **No measurable change** |
@@ -31,7 +31,7 @@ Measurements were taken on Windows 11 with Voicemeeter Potato. The size of your 
 - Audio sessions close after playback. The engine caches two short clips and streams long WAV files in blocks of up to 64 KiB per playing copy.
 - Compressed audio is decoded in chunks during import. For MP4, Windows Media Foundation extracts the first audio track. Playback uses the resulting WAV.
 - Russian and English are built into the executable. Text is updated at startup and when you change languages.
-- Mixer polling pauses in the tray, including when the Potato button is enabled. Global hotkeys remain active.
+- Mixer readings stop updating in the tray. If the Potato button has yet to be restored at startup, Soundpad retries every three seconds and stops checking after confirming registration. Global hotkeys remain active.
 - The counter shows elapsed time for mixer playback and local preview. It updates on each elapsed second while the library is visible.
 
 ## Getting started
@@ -46,7 +46,7 @@ Measurements were taken on Windows 11 with Voicemeeter Potato. The size of your 
 - **Add sounds** accepts WAV, MP3, M4A, AAC, FLAC, WMA, and MP4 with an audio track Windows can decode. WAV files are copied into the library. Other formats are saved as PCM WAV. The library reads the top-level folder and supports mono or stereo 16-bit PCM WAV at 8–96 kHz with no duration limit. WAV files above 4 GiB use RF64. Existing filenames are skipped.
 - **Search and favorites** make clips easier to find. **Ctrl+F** focuses search. The table shows clip names, hotkeys, volume, and duration. Soundpad remembers the window size, and global hotkeys work for clips hidden by a filter.
 - **Categories** are assigned in the selected sound panel. Enter a new name or choose an existing one and click **Save**. Save an empty field to clear the category. The library filter shows one category or all clips and works with search and favorites.
-- **Clip volume** can be adjusted during playback. **Reset** returns it to 100%. **Normalize** measures the average level of the selected clip and adjusts its gain within a peak limit.
+- **Clip volume** can be adjusted during playback. **Reset** returns it to 100%. **Normalize audio…** can analyze the selected sound, a category, or the entire library. It processes one clip at a time and saves each clip's gain within a peak limit. The WAV files stay intact. **Cancel analysis** stops the batch and keeps the results for clips already analyzed.
 - **Hotkey profiles** store separate bindings for clips and the stop-all action. The selector at the top applies the chosen profile immediately. Pressing a clip's hotkey again can stop it or layer another copy.
 - **Preview** plays the selected clip through the configured Windows output. **Stop preview** ends preview playback, and **Stop all** ends playback on both routes. If Voicemeeter has taken exclusive control of the headphones, use a separate mixer input routed only to A1.
 - **Start in the tray on sign-in** is available in Settings. Use `VM Soundpad.exe --tray` to launch directly into the tray.

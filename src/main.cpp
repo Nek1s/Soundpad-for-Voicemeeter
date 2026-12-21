@@ -24,7 +24,9 @@ constexpr UINT normalizationMessage = WM_APP + 3;
 constexpr UINT firstRunMessage = WM_APP + 4;
 constexpr UINT importMessage = WM_APP + 5;
 constexpr UINT refreshRenamedMessage = WM_APP + 9;
+constexpr UINT normalizationProgressMessage = WM_APP + 11;
 constexpr UINT_PTR mixerTimer = 1;
+constexpr UINT_PTR shortcutTimer = 2;
 constexpr int firstHotkey = 100;
 constexpr int stopHotkey = 98;
 constexpr size_t lastHotkeyRow = (0xbfff - firstHotkey - 1) / 2;
@@ -54,6 +56,8 @@ constexpr Caption emptyHotkeySelection{L"Выберите клип в библи
 constexpr Caption addMixerShortcut{L"Добавить кнопку Soundpad в Voicemeeter", L"Add Soundpad button to Voicemeeter"};
 constexpr Caption importProgress{L"Импорт звуков…", L"Importing sounds…"};
 constexpr Caption normalizationProgress{L"Анализ громкости выбранного WAV…", L"Analyzing clip volume…"};
+constexpr Caption normalizeSound{L"Выровнять звук…", L"Normalize audio…"};
+constexpr Caption cancelNormalization{L"Отменить анализ", L"Cancel analysis"};
 constexpr Caption allCategories{L"Все категории", L"All categories"};
 constexpr Caption noCategory{L"Без категории", L"No category"};
 constexpr auto languageSetting = L"InterfaceLanguage";
@@ -103,6 +107,14 @@ struct Sound {
     Binding binding;
     bool extra = false;
     bool favorite = false;
+    uint64_t volumeRevision = 0;
+};
+
+struct NormalizationTarget {
+    std::filesystem::path path;
+    ClipVolume volume;
+    uint64_t revision;
+    unsigned gain = UINT_MAX;
 };
 
 int CompareCategories(const std::wstring& first, const std::wstring& second) {
@@ -183,11 +195,11 @@ public:
         profilesPicker_ = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
                               626, 17, 166, 180, profilePicker, moveRight);
         Button(settingsCaption, 808, 16, 112, settingsButton, BS_PUSHBUTTON, moveRight);
-        status_ = Label(L"", 20, 528, 899, 32, growWide | moveDown);
+        status_ = Label(L"", 20, 528, 513, 39, growWide | moveDown);
 
         pageControls_ = &libraryControls_;
         Add(L"BUTTON", {L"Библиотека", L"Library"}, BS_GROUPBOX, 16, 57, 518, 464, 0, growWide | growTall);
-        Add(L"BUTTON", {L"Выбранный звук", L"Selected sound"}, BS_GROUPBOX, 548, 57, 374, 279, 0, moveRight);
+        Add(L"BUTTON", {L"Выбранный звук", L"Selected sound"}, BS_GROUPBOX, 548, 57, 374, 241, 0, moveRight);
         Label({L"Поиск · Ctrl+F", L"Search · Ctrl+F"}, 28, 78, 204, 19);
         search_ = Add(L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP,
                       28, 99, 346, 25, searchClips, growWide);
@@ -216,44 +228,43 @@ public:
         previewButton_ = Button(previewCaption, 740, 110, 168, previewClip, BS_PUSHBUTTON, moveRight);
         stopButton_ = Button(stopCaption, 562, 145, 168, stop, BS_PUSHBUTTON, moveRight);
         editHotkey_ = Button({L"Настроить хоткей", L"Set hotkey"}, 740, 145, 168, editSelectedHotkey, BS_PUSHBUTTON, moveRight);
-        nowPlaying_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 562, 180, 268, 21, 0, moveRight);
-        nowPreview_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 562, 201, 268, 21, 0, moveRight);
-        positionLabels_[0] = Add(L"STATIC", L"", SS_RIGHT, 832, 180, 76, 21, 0, moveRight);
-        positionLabels_[1] = Add(L"STATIC", L"", SS_RIGHT, 832, 201, 76, 21, 0, moveRight);
-        Label({L"Громкость", L"Volume"}, 562, 234, 102, 22, moveRight);
-        volumeValue_ = Label(L"", 674, 234, 49, 22, moveRight);
-        resetButton_ = Button({L"Сброс", L"Reset"}, 853, 228, 55, resetVolume, BS_PUSHBUTTON, moveRight);
+        nowPlaying_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 562, 526, 268, 19, 0, moveRight | moveDown);
+        nowPreview_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 562, 546, 268, 19, 0, moveRight | moveDown);
+        positionLabels_[0] = Add(L"STATIC", L"", SS_RIGHT, 832, 526, 76, 19, 0, moveRight | moveDown);
+        positionLabels_[1] = Add(L"STATIC", L"", SS_RIGHT, 832, 546, 76, 19, 0, moveRight | moveDown);
+        Label({L"Громкость", L"Volume"}, 562, 189, 102, 22, moveRight);
+        volumeValue_ = Label(L"", 674, 189, 49, 22, moveRight);
+        resetButton_ = Button({L"Сброс", L"Reset"}, 853, 183, 55, resetVolume, BS_PUSHBUTTON, moveRight);
         volume_ = Add(TRACKBAR_CLASSW, L"", TBS_AUTOTICKS | WS_TABSTOP,
-                      729, 222, 120, 40, volumeSlider, moveRight);
+                      729, 177, 120, 40, volumeSlider, moveRight);
         SendMessageW(volume_, TBM_SETRANGE, FALSE, MAKELPARAM(0, maxClipVolume));
         SendMessageW(volume_, TBM_SETTICFREQ, 100, 0);
         SendMessageW(volume_, TBM_SETPAGESIZE, 0, 10);
-        favorite_ = Button({L"В избранном", L"Favorite"}, 562, 268, 168, favoriteClip, BS_AUTOCHECKBOX, moveRight);
-        normalize_ = Button({L"Выровнять", L"Normalize"}, 740, 268, 168, normalizeClip, BS_PUSHBUTTON, moveRight);
-        Label({L"Категория", L"Category"}, 562, 305, 83, 21, moveRight);
+        favorite_ = Button({L"В избранном", L"Favorite"}, 562, 223, 168, favoriteClip, BS_AUTOCHECKBOX, moveRight);
+        normalize_ = Button(normalizeSound, 740, 223, 168, normalizeClip, BS_PUSHBUTTON, moveRight);
+        Label({L"Категория", L"Category"}, 562, 264, 83, 21, moveRight);
         categoryInput_ = Add(L"COMBOBOX", L"", CBS_DROPDOWN | WS_TABSTOP | WS_VSCROLL | CBS_AUTOHSCROLL,
-                             648, 301, 166, 215, categoryInput, moveRight);
+                             648, 260, 166, 215, categoryInput, moveRight);
         SendMessageW(categoryInput_, CB_LIMITTEXT, 64, 0);
         COMBOBOXINFO categoryInfo{};
         categoryInfo.cbSize = sizeof(categoryInfo);
         if (GetComboBoxInfo(categoryInput_, &categoryInfo)) categoryEdit_ = categoryInfo.hwndItem;
         SetCue(categoryEdit_, noCategory);
-        saveCategory_ = Button({L"Сохранить", L"Save"}, 821, 300, 87, saveCategory, BS_PUSHBUTTON, moveRight);
-        Add(L"BUTTON", {L"Маршрут Voicemeeter", L"Voicemeeter routing"}, BS_GROUPBOX, 548, 341, 374, 180, 0, moveRight);
+        saveCategory_ = Button({L"Сохранить", L"Save"}, 821, 259, 87, saveCategory, BS_PUSHBUTTON, moveRight);
+        Add(L"BUTTON", {L"Маршрут Voicemeeter", L"Voicemeeter routing"}, BS_GROUPBOX, 548, 315, 374, 180, 0, moveRight);
         output_ = Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
-                      562, 363, 346, 170, outputPicker, moveRight);
-        mixerStatus_ = Label(L"", 562, 393, 346, 22, moveRight);
-        routeStatus_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 562, 416, 346, 20, 0, moveRight);
+                      562, 340, 346, 170, outputPicker, moveRight);
+        mixerStatus_ = Label(L"", 562, 371, 346, 22, moveRight);
+        routeStatus_ = Add(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, 562, 397, 346, 20, 0, moveRight);
         for (size_t i = 0; i < std::size(buses); ++i) {
             const auto& bus = buses[i];
             const bool outputA = i < 5;
             const auto column = static_cast<int>(outputA ? i : i - 5);
-            busControls_[i] = Button(bus.label, 562 + column * 43, outputA ? 439 : 466,
+            busControls_[i] = Button(bus.label, 562 + column * 43, outputA ? 425 : 456,
                                      43, bus.control, BS_AUTOCHECKBOX, moveRight);
         }
-        muted_ = Button({L"Без звука", L"Mute"}, 697, 466, 92, mute, BS_AUTOCHECKBOX, moveRight);
-        mixerButton_ = Button({L"Микшер", L"Mixer"}, 830, 466, 78, showMixer, BS_PUSHBUTTON, moveRight);
-        Label({L"A — устройства   ·   B — виртуальные выходы", L"A — devices   ·   B — virtual outputs"}, 562, 497, 346, 20, moveRight);
+        muted_ = Button({L"Без звука", L"Mute"}, 697, 456, 92, mute, BS_AUTOCHECKBOX, moveRight);
+        mixerButton_ = Button({L"Микшер", L"Mixer"}, 830, 456, 78, showMixer, BS_PUSHBUTTON, moveRight);
         pageControls_ = nullptr;
 
         tray_.cbSize = sizeof(tray_);
@@ -296,6 +307,15 @@ public:
             SetTimer(window_, mixerTimer, 750, nullptr);
         } else {
             KillTimer(window_, mixerTimer);
+        }
+    }
+
+    void Timer(UINT_PTR id) {
+        if (id == mixerTimer) {
+            SyncMixer();
+        } else if (id == shortcutTimer && shortcutRetrying_) {
+            RefreshEdition();
+            SyncMixerShortcut(true, true);
         }
     }
 
@@ -440,7 +460,7 @@ public:
         }
         if (id == renameClip) BeginRename();
         if (id == revealClip) RevealClip();
-        if (id == normalizeClip) NormalizeSelected();
+        if (id == normalizeClip) NormalizeMenu();
         if (id == repeatAction && notification == CBN_SELCHANGE) ChangeRepeat();
         if (id == languagePicker && notification == CBN_SELCHANGE) ChangeLanguage();
         if (id == chooseFolder) ChangeFolder();
@@ -533,6 +553,8 @@ public:
     void SyncPlaying() {
         const auto regular = player_.State(false);
         const auto local = player_.State(true);
+        regularPlaying_ = regular.count != 0;
+        localPlaying_ = local.count != 0;
         const auto line = [&](const wchar_t* prefix, const Playing& playing) {
             const auto matching = std::ranges::find(clips_, playing.volume, &Sound::volume);
             std::wstring text = prefix + (matching == clips_.end() ? playing.path.stem().wstring() : matching->name);
@@ -541,10 +563,18 @@ public:
         };
         SetWindowTextW(nowPlaying_, regular.count ? line(Text({L"В микшере · ", L"In mixer · "}), regular).c_str() : Text({L"Микшер · готов", L"Mixer · ready"}));
         SetWindowTextW(nowPreview_, local.count ? line(Text({L"Только мне · ", L"Preview · "}), local).c_str() : Text({L"Предпрослушивание · готово", L"Preview · ready"}));
-        localPlaying_ = local.count != 0;
         SetWindowTextW(previewButton_, Text(localPlaying_ ? Caption{L"Стоп локально", L"Stop preview"} : previewCaption));
         EnableWindow(previewButton_, localPlaying_ || SelectedClip() < clips_.size());
         if (mixerPolling_) SyncPositions();
+    }
+
+    HBRUSH StatusBrush(HWND control, HDC canvas) const {
+        if ((control == nowPlaying_ && !regularPlaying_) || (control == nowPreview_ && !localPlaying_)) {
+            SetTextColor(canvas, GetSysColor(COLOR_GRAYTEXT));
+            SetBkColor(canvas, GetSysColor(COLOR_BTNFACE));
+            return GetSysColorBrush(COLOR_BTNFACE);
+        }
+        return nullptr;
     }
 
     void SyncPositions() {
@@ -557,36 +587,59 @@ public:
         }
     }
 
-    void FinishNormalization(unsigned gain) {
+    void FinishNormalization(size_t analyzed) {
         if (!normalizer_.joinable()) return;
+        const bool cancelled = normalizer_.get_stop_token().stop_requested();
         normalizer_.join();
-        const auto target = std::exchange(normalizingVolume_, {});
+        auto targets = std::exchange(normalizationTargets_, {});
+        size_t updated = 0;
+        unsigned singleGain = 0;
+        Caption singleStatus{L"Клип изменился за время анализа.", L"The clip changed during analysis."};
+        for (size_t i = 0; i < std::min(analyzed, targets.size()); ++i) {
+            const auto& target = targets[i];
+            const auto clip = std::ranges::lower_bound(clips_, target.path, {}, &Sound::path);
+            if (clip == clips_.end() || clip->path != target.path || clip->volume != target.volume ||
+                clip->volumeRevision != target.revision) continue;
+            if (target.gain > maxClipVolume) {
+                singleStatus = {L"Не удалось проанализировать WAV.", L"Could not analyze the WAV file."};
+            } else if (!target.gain) {
+                singleStatus = {L"В клипе слишком тихий сигнал для выравнивания.", L"The clip is too quiet to normalize."};
+            } else if (!SaveClipSetting(clip->path, clip->extra, L"Volume", target.gain)) {
+                singleStatus = {L"Не удалось сохранить громкость звука.", L"Could not save the clip volume."};
+            } else {
+                clip->volume->store(target.gain, std::memory_order_relaxed);
+                const auto index = static_cast<size_t>(clip - clips_.begin());
+                const auto visible = std::ranges::lower_bound(visibleClips_, index);
+                if (visible != visibleClips_.end() && *visible == index) {
+                    SetCell(static_cast<int>(visible - visibleClips_.begin()), 2, VolumeText(*clip));
+                }
+                singleGain = target.gain;
+                ++updated;
+            }
+        }
+        const auto count = targets.size();
         SyncSelection();
-        const auto clip = std::ranges::find(clips_, target, &Sound::volume);
-        if (clip == clips_.end()) {
-            SetDefaultStatus();
-            return;
+        if (count == 1 && !cancelled) {
+            if (updated) {
+                const auto message = Text({L"Громкость выровнена до ", L"Volume normalized to "}) +
+                    std::to_wstring(singleGain) + L"%.";
+                SetWindowTextW(status_, message.c_str());
+            } else {
+                SetWindowTextW(status_, Text(singleStatus));
+            }
+        } else {
+            const auto message = (cancelled ? Text({L"Анализ отменён. Обновлено ", L"Analysis cancelled. Updated "})
+                                             : Text({L"Громкость обновлена у ", L"Updated volume for "})) +
+                std::to_wstring(updated) + Text({L" из ", L" of "}) + std::to_wstring(count) +
+                Text({L" клипов.", L" clips."});
+            SetWindowTextW(status_, message.c_str());
         }
-        if (gain > maxClipVolume) {
-            SetWindowTextW(status_, Text({L"Не удалось проанализировать WAV.", L"Could not analyze the WAV file."}));
-            return;
-        }
-        if (gain == 0) {
-            SetWindowTextW(status_, Text({L"В клипе слишком тихий сигнал для выравнивания.", L"The clip is too quiet to normalize."}));
-            return;
-        }
-        if (clip->volume->load(std::memory_order_relaxed) != normalizingGain_) {
-            SetWindowTextW(status_, Text({L"Громкость клипа уже изменена вручную.", L"Clip volume has already been adjusted manually."}));
-            return;
-        }
-        if (!SaveClipSetting(clip->path, clip->extra, L"Volume", gain)) {
-            SetWindowTextW(status_, Text({L"Не удалось сохранить громкость звука.", L"Could not save the clip volume."}));
-            return;
-        }
-        clip->volume->store(gain, std::memory_order_relaxed);
-        UpdateClipLabel(static_cast<size_t>(clip - clips_.begin()));
-        SyncSelection();
-        SetWindowTextW(status_, (Text({L"Громкость выровнена до ", L"Volume normalized to "}) + std::to_wstring(gain) + L"%.").c_str());
+    }
+
+    void NormalizationProgress(size_t processed) {
+        if (!normalizer_.joinable()) return;
+        normalizationDone_ = processed;
+        ShowNormalizationProgress();
     }
 
     void FinishImport() {
@@ -782,14 +835,15 @@ private:
                 migrated &= SaveClipSetting(path, extra, L"Hotkey", *saved);
             }
             const auto gain = std::min<DWORD>(ReadClipSetting(path, extra, L"Volume").value_or(100), maxClipVolume);
-            auto volume = old != oldClips.end() && old->path == path ? old->volume
+            const bool existing = old != oldClips.end() && old->path == path;
+            auto volume = existing ? old->volume
                 : std::make_shared<std::atomic<unsigned>>(gain);
             auto name = path.stem().wstring();
             const bool favorite = ReadClipSetting(path, extra, L"Favorite").value_or(0) != 0;
             const auto duration = WavDuration(path);
             auto category = ReadClipCategory(path, extra);
             Sound clip{std::move(path), std::move(name), std::move(volume),
-                       duration, std::move(category), {}, extra, favorite};
+                       duration, std::move(category), {}, extra, favorite, existing ? old->volumeRevision : 0};
             clips_.push_back(std::move(clip));
         }
         if (migrate && migrated && !error && !folder_.empty()) SaveSetting(settingsKey, L"HotkeysInitialized", 1);
@@ -1054,6 +1108,7 @@ private:
         const auto clip = SelectedClip();
         if (clip >= clips_.size()) return;
         auto& sound = clips_[clip];
+        ++sound.volumeRevision;
         sound.volume->store(gain, std::memory_order_relaxed);
         SyncVolumeLabel();
         SetCell(static_cast<int>(SelectedRow()), 2, VolumeText(sound));
@@ -1065,7 +1120,9 @@ private:
     void BeginRename() {
         const auto clip = SelectedClip();
         if (clip >= clips_.size()) return;
-        if (importer_.joinable() || normalizingVolume_ == clips_[clip].volume) {
+        if (importer_.joinable() ||
+            std::ranges::find(normalizationTargets_, clips_[clip].volume, &NormalizationTarget::volume) !=
+                normalizationTargets_.end()) {
             SetWindowTextW(status_, Text({L"Переименование доступно после обработки файла.", L"You can rename the clip after processing finishes."}));
             return;
         }
@@ -1134,7 +1191,7 @@ private:
         EnableWindow(resetButton_, selected);
         EnableWindow(editHotkey_, selected);
         EnableWindow(favorite_, selected);
-        EnableWindow(normalize_, selected && !normalizer_.joinable());
+        SyncNormalizeButton();
         EnableWindow(categoryInput_, selected);
         EnableWindow(saveCategory_, selected);
         if (categoryRow_ != row) {
@@ -1320,29 +1377,106 @@ private:
         SetDefaultStatus();
     }
 
-    void NormalizeSelected() {
+    void NormalizeMenu() {
+        if (normalizer_.joinable()) {
+            normalizer_.request_stop();
+            SyncNormalizeButton();
+            ShowNormalizationProgress();
+            return;
+        }
+        if (clips_.empty()) return;
+        constexpr UINT oneClip = 1, allClips = 2, firstCategory = 3;
         const auto row = SelectedClip();
-        if (row >= clips_.size() || normalizer_.joinable()) return;
-        auto& clip = clips_[row];
-        normalizingVolume_ = clip.volume;
-        normalizingGain_ = clip.volume->load(std::memory_order_relaxed);
-        try {
-            normalizer_ = std::jthread([window = window_, path = clip.path](std::stop_token stop) {
-                unsigned gain = UINT_MAX;
-                try {
-                    gain = NormalizedVolume(path, stop).value_or(UINT_MAX);
-                } catch (...) {
-                    // A decoding or allocation failure must not stop the soundboard.
+        const auto menu = CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu, MF_STRING | (row >= clips_.size() ? MF_GRAYED : 0), oneClip,
+                    Text({L"Выбранный звук", L"Selected sound"}));
+        const auto categoryNames = categories_;
+        if (!categoryNames.empty()) {
+            if (const auto submenu = CreatePopupMenu()) {
+                for (size_t i = 0; i < categoryNames.size(); ++i) {
+                    auto name = categoryNames[i];
+                    for (size_t amp = 0; (amp = name.find(L'&', amp)) != std::wstring::npos; amp += 2) {
+                        name.insert(amp, 1, L'&');
+                    }
+                    AppendMenuW(submenu, MF_STRING, firstCategory + i, name.c_str());
                 }
-                PostMessageW(window, normalizationMessage, gain, 0);
+                if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(submenu),
+                                 Text({L"По категории", L"By category"}))) DestroyMenu(submenu);
+            }
+        }
+        AppendMenuW(menu, MF_STRING, allClips, Text({L"Вся библиотека", L"Entire library"}));
+        RECT area{};
+        GetWindowRect(normalize_, &area);
+        const auto selected = static_cast<UINT>(TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN,
+                                                              area.right, area.bottom, 0, window_, nullptr));
+        DestroyMenu(menu);
+        if (selected == oneClip) {
+            StartNormalization(SelectedClip(), {});
+        } else if (selected == allClips) {
+            StartNormalization(clips_.size(), {});
+        } else if (selected >= firstCategory && selected - firstCategory < categoryNames.size()) {
+            StartNormalization(clips_.size(), categoryNames[selected - firstCategory]);
+        }
+    }
+
+    void StartNormalization(size_t row, const std::wstring& category) {
+        if (normalizer_.joinable()) return;
+        for (size_t i = 0; i < clips_.size(); ++i) {
+            const auto& clip = clips_[i];
+            if (row < clips_.size() && i != row) continue;
+            if (!category.empty() && CompareCategories(clip.category, category) != CSTR_EQUAL) continue;
+            normalizationTargets_.push_back({clip.path, clip.volume, clip.volumeRevision});
+        }
+        if (normalizationTargets_.empty()) return;
+        normalizationDone_ = 0;
+        try {
+            normalizer_ = std::jthread([this](std::stop_token stop) {
+                if (normalizationTargets_.size() > 1) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                size_t done = 0;
+                auto lastUpdate = GetTickCount64();
+                for (auto& target : normalizationTargets_) {
+                    if (stop.stop_requested()) break;
+                    try {
+                        target.gain = NormalizedVolume(target.path, stop).value_or(UINT_MAX);
+                    } catch (...) {
+                        // A decoding or allocation failure applies only to this clip.
+                    }
+                    if (stop.stop_requested()) break;
+                    ++done;
+                    const auto now = GetTickCount64();
+                    if (now - lastUpdate >= 500) {
+                        PostMessageW(window_, normalizationProgressMessage, done, 0);
+                        lastUpdate = now;
+                    }
+                }
+                PostMessageW(window_, normalizationMessage, done, 0);
             });
         } catch (const std::system_error&) {
-            normalizingVolume_.reset();
+            normalizationTargets_.clear();
             SetWindowTextW(status_, Text({L"Не удалось запустить анализ WAV.", L"Could not start WAV analysis."}));
             return;
         }
-        EnableWindow(normalize_, FALSE);
-        SetWindowTextW(status_, Text(normalizationProgress));
+        SyncNormalizeButton();
+        ShowNormalizationProgress();
+    }
+
+    void SyncNormalizeButton() {
+        const bool active = normalizer_.joinable();
+        EnableWindow(normalize_, active ? !normalizer_.get_stop_token().stop_requested() : !clips_.empty());
+        SetWindowTextW(normalize_, Text(active ? cancelNormalization : normalizeSound));
+    }
+
+    void ShowNormalizationProgress() {
+        if (normalizer_.get_stop_token().stop_requested()) {
+            SetWindowTextW(status_, Text({L"Отмена анализа…", L"Cancelling analysis…"}));
+        } else if (normalizationTargets_.size() == 1) {
+            SetWindowTextW(status_, Text(normalizationProgress));
+        } else {
+            const auto text = Text({L"Выравнивание звука · ", L"Normalizing audio · "}) +
+                std::to_wstring(normalizationDone_) + L" / " + std::to_wstring(normalizationTargets_.size());
+            SetWindowTextW(status_, text.c_str());
+        }
     }
 
     void ChangeRepeat() {
@@ -1403,6 +1537,7 @@ private:
             SetWindowTextW(settingsClip_, Text(emptyHotkeySelection));
         }
         InvalidateRect(playButton_, nullptr, FALSE);
+        SyncNormalizeButton();
         SyncProfiles();
         SyncSettingsChoices(StopIsTarget());
         SyncPreviewOutputs();
@@ -1411,7 +1546,7 @@ private:
         SyncStopButton();
         SyncMixer();
         if (importer_.joinable()) SetWindowTextW(status_, Text(importProgress));
-        else if (normalizer_.joinable()) SetWindowTextW(status_, Text(normalizationProgress));
+        else if (normalizer_.joinable()) ShowNormalizationProgress();
         else SetDefaultStatus();
     }
 
@@ -1586,16 +1721,30 @@ private:
         EnableWindow(playButton_, SelectedStrip() >= 0 && SelectedClip() < clips_.size());
     }
 
-    void SyncMixerShortcut(bool refreshRegistration = false) {
+    void SyncMixerShortcut(bool refreshRegistration = false, bool retry = false) {
         if (!mixerShortcut_ && !mixerShortcutEnabled_ && !mixerShortcutRegistered_) return;
         const bool available = edition_ == 3 && remote_.SupportsMixerButton();
         if (!available) {
             mixerShortcutRegistered_ = false;
+            shortcutConfirmed_ = false;
         } else if ((mixerShortcutEnabled_ != mixerShortcutRegistered_ ||
                     (refreshRegistration && mixerShortcutEnabled_)) &&
                    !FindWindowW(legacyShortcutWindowClass, nullptr)) {
             if (remote_.SetMixerButton(mixerShortcutEnabled_, window_, trayOpen)) {
+                // The mixer can accept the button before its main window has finished starting.
+                shortcutConfirmed_ = mixerShortcutEnabled_ && (shortcutConfirmed_ || (retry && mixerShortcutRegistered_));
                 mixerShortcutRegistered_ = mixerShortcutEnabled_;
+            } else if (mixerShortcutEnabled_) {
+                mixerShortcutRegistered_ = false;
+                shortcutConfirmed_ = false;
+            }
+        }
+        const bool pending = mixerShortcutEnabled_ && remote_.Available() && !shortcutConfirmed_;
+        if (pending != shortcutRetrying_) {
+            if (pending) shortcutRetrying_ = SetTimer(window_, shortcutTimer, 3000, nullptr) != 0;
+            else {
+                KillTimer(window_, shortcutTimer);
+                shortcutRetrying_ = false;
             }
         }
         if (!mixerShortcut_) return;
@@ -1629,6 +1778,10 @@ private:
     }
 
     void SetDefaultStatus() {
+        if (normalizer_.joinable()) {
+            ShowNormalizationProgress();
+            return;
+        }
         const auto* output = SelectedOutput();
         if (NeedsFolder()) SetWindowTextW(status_, Text({L"Для начала выберите папку библиотеки в настройках.", L"Choose a library folder in Settings to get started."}));
         else if (folderScanFailed_) SetWindowTextW(status_, Text({L"Не удалось прочитать папку звуков. Проверьте путь в настройках.", L"Could not read the library folder. Check the path in Settings."}));
@@ -1640,7 +1793,7 @@ private:
             SetWindowTextW(status_, Text({L"Хоткей остановки занят. Остановка доступна кнопкой «Стоп».", L"The stop hotkey is in use. You can use the “Stop all” button."}));
         else {
             const auto count = std::to_wstring(visibleClips_.size()) + Text({L" из ", L" of "}) + std::to_wstring(clips_.size());
-            SetWindowTextW(status_, (Text({L"Звуков в списке: ", L"Sounds listed: "}) + count + Text({L"   ·   Общий уровень — фейдер Voicemeeter", L"   ·   Use the Voicemeeter fader for overall volume"})).c_str());
+            SetWindowTextW(status_, (Text({L"Звуков в списке: ", L"Sounds listed: "}) + count).c_str());
         }
     }
 
@@ -1691,10 +1844,13 @@ private:
     Binding stopBinding_;
     bool mixerShortcutEnabled_ = false;
     bool mixerShortcutRegistered_ = false;
+    bool shortcutRetrying_ = false;
+    bool shortcutConfirmed_ = false;
     bool settingsOpen_ = false;
     bool english_ = false;
     bool folderScanFailed_ = false;
     bool mixerPolling_ = false;
+    bool regularPlaying_ = false;
     bool localPlaying_ = false;
     bool startingRename_ = false;
     bool updatingList_ = false;
@@ -1704,8 +1860,8 @@ private:
     std::jthread normalizer_;
     std::jthread importer_;
     ImportResult importResult_{};
-    ClipVolume normalizingVolume_;
-    unsigned normalizingGain_ = 100;
+    std::vector<NormalizationTarget> normalizationTargets_;
+    size_t normalizationDone_ = 0;
     std::vector<Output> outputs_;
     std::vector<Output> localOutputs_;
     std::vector<Sound> clips_;
@@ -1795,7 +1951,11 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             case WM_NOTIFY: return app->ListNotification(*reinterpret_cast<const NMHDR*>(lparam));
             case WM_CONTEXTMENU: app->ListMenu(reinterpret_cast<HWND>(wparam), lparam); return 0;
             case WM_DRAWITEM: if (app->DrawButton(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam))) return TRUE; break;
-            case WM_TIMER: app->SyncMixer(); return 0;
+            case WM_TIMER: app->Timer(wparam); return 0;
+            case WM_CTLCOLORSTATIC:
+                if (const auto brush = app->StatusBrush(reinterpret_cast<HWND>(lparam), reinterpret_cast<HDC>(wparam)))
+                    return reinterpret_cast<LRESULT>(brush);
+                break;
             case WM_SHOWWINDOW: app->Visible(wparam != 0); break;
             case WM_SIZE:
                 if (wparam != SIZE_MINIMIZED) app->Layout();
@@ -1813,7 +1973,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             case audioErrorMessage: app->AudioError(static_cast<unsigned>(wparam), lparam != 0); return 0;
             case playbackChangedMessage: app->SyncPlaying(); return 0;
             case playbackProgressMessage: app->SyncPositions(); return 0;
-            case normalizationMessage: app->FinishNormalization(static_cast<unsigned>(wparam)); return 0;
+            case normalizationMessage: app->FinishNormalization(wparam); return 0;
+            case normalizationProgressMessage: app->NormalizationProgress(wparam); return 0;
             case firstRunMessage: app->FirstRun(); return 0;
             case importMessage: app->FinishImport(); return 0;
             case refreshRenamedMessage: app->RefreshRenamed(); return 0;
