@@ -122,13 +122,22 @@ struct NormalizationTarget {
     unsigned gain = UINT_MAX;
 };
 
-constexpr COLORREF categoryColors[][6]{
-    {RGB(16, 93, 156), RGB(139, 57, 15), RGB(18, 105, 67), RGB(106, 57, 145), RGB(157, 44, 87), RGB(113, 84, 10)},
-    {RGB(132, 198, 250), RGB(249, 166, 106), RGB(119, 219, 174), RGB(207, 172, 246), RGB(247, 150, 188), RGB(226, 198, 107)}
+constexpr COLORREF categoryColors[][12]{
+    {RGB(16, 93, 156), RGB(172, 76, 11), RGB(18, 105, 67), RGB(106, 57, 145),
+     RGB(157, 44, 87), RGB(121, 92, 13), RGB(13, 113, 140), RGB(87, 98, 113),
+     RGB(183, 43, 50), RGB(57, 120, 16), RGB(68, 68, 168), RGB(140, 73, 48)},
+    {RGB(132, 198, 250), RGB(249, 166, 106), RGB(119, 219, 174), RGB(207, 172, 246),
+     RGB(247, 150, 188), RGB(226, 198, 107), RGB(103, 211, 231), RGB(176, 190, 206),
+     RGB(255, 142, 141), RGB(169, 215, 119), RGB(158, 160, 248), RGB(222, 168, 139)}
 };
+constexpr auto categoryColorCount = std::size(categoryColors[0]);
 
 int CompareCategories(const std::wstring& first, const std::wstring& second) {
     return CompareStringOrdinal(first.c_str(), -1, second.c_str(), -1, TRUE);
+}
+
+bool CategoryLess(const std::wstring& first, const std::wstring& second) {
+    return CompareCategories(first, second) == CSTR_LESS_THAN;
 }
 
 UINT HotkeyModifiers(WORD chord) {
@@ -547,33 +556,30 @@ public:
 
     HIMAGELIST CreateCategoryImages() const {
         constexpr int size = 10;
-        const auto images = ImageList_Create(size, size, ILC_COLOR24 | ILC_MASK,
-                                             static_cast<int>(std::size(categoryColors[0])), 0);
+        const auto images = ImageList_Create(size, size, ILC_COLOR32, static_cast<int>(categoryColorCount), 0);
         if (!images) return nullptr;
-        const auto screen = GetDC(list_);
-        const auto canvas = CreateCompatibleDC(screen);
-        const auto bitmap = CreateCompatibleBitmap(screen, size, size);
-        const auto previous = canvas && bitmap ? SelectObject(canvas, bitmap) : nullptr;
-        if (previous) {
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(info.bmiHeader);
+        info.bmiHeader.biWidth = size;
+        info.bmiHeader.biHeight = -size;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* data = nullptr;
+        if (const auto bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &data, nullptr, 0)) {
+            auto* pixels = static_cast<uint32_t*>(data);
             const auto background = GetSysColor(COLOR_WINDOW);
             const bool dark = GetRValue(background) + GetGValue(background) + GetBValue(background) < 384;
-            constexpr auto transparent = RGB(255, 0, 255);
-            const RECT bounds{0, 0, size, size};
-            const RECT marker{1, 1, size - 1, size - 1};
-            const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
             for (const auto color : categoryColors[dark]) {
-                SetDCBrushColor(canvas, transparent);
-                FillRect(canvas, &bounds, brush);
-                SetDCBrushColor(canvas, color);
-                FillRect(canvas, &marker, brush);
-                ImageList_AddMasked(images, bitmap, transparent);
+                const auto pixel = 0xff000000u | (uint32_t(GetRValue(color)) << 16) |
+                    (uint32_t(GetGValue(color)) << 8) | GetBValue(color);
+                std::fill_n(pixels, size * size, 0);
+                for (int y = 1; y < size - 1; ++y) std::fill_n(pixels + y * size + 1, size - 2, pixel);
+                ImageList_Add(images, bitmap, nullptr);
             }
-            SelectObject(canvas, previous);
+            DeleteObject(bitmap);
         }
-        if (bitmap) DeleteObject(bitmap);
-        if (canvas) DeleteDC(canvas);
-        if (screen) ReleaseDC(list_, screen);
-        if (ImageList_GetImageCount(images) == static_cast<int>(std::size(categoryColors[0]))) return images;
+        if (ImageList_GetImageCount(images) == static_cast<int>(categoryColorCount)) return images;
         ImageList_Destroy(images);
         return nullptr;
     }
@@ -1091,22 +1097,31 @@ private:
         for (const auto& clip : clips_) {
             if (!clip.category.empty()) categories_.push_back(clip.category);
         }
-        std::ranges::sort(categories_, [](const auto& a, const auto& b) {
-            return CompareCategories(a, b) == CSTR_LESS_THAN;
-        });
+        std::ranges::sort(categories_, CategoryLess);
         categories_.erase(std::unique(categories_.begin(), categories_.end(), [](const auto& a, const auto& b) {
             return CompareCategories(a, b) == CSTR_EQUAL;
         }), categories_.end());
+        std::array<size_t, categoryColorCount> colorUse{};
+        std::vector<unsigned> tints;
+        tints.reserve(categories_.size());
+        for (const auto& name : categories_) {
+            uint32_t hash = 2166136261u;
+            for (const auto ch : name) hash = (hash ^ ch) * 16777619u;
+            const auto preferred = hash % categoryColorCount;
+            auto chosen = preferred;
+            for (size_t offset = 1; colorUse[chosen] && offset < categoryColorCount; ++offset) {
+                const auto candidate = (preferred + offset) % categoryColorCount;
+                if (colorUse[candidate] < colorUse[chosen]) chosen = candidate;
+            }
+            ++colorUse[chosen];
+            tints.push_back(static_cast<unsigned>(chosen) + 1);
+        }
         for (auto& clip : clips_) {
             clip.categoryTint = 0;
             if (clip.category.empty()) continue;
-            const auto canonical = std::ranges::lower_bound(categories_, clip.category, [](const auto& a, const auto& b) {
-                return CompareCategories(a, b) == CSTR_LESS_THAN;
-            });
+            const auto canonical = std::ranges::lower_bound(categories_, clip.category, CategoryLess);
             if (canonical == categories_.end()) continue;
-            uint32_t hash = 2166136261u;
-            for (const auto ch : *canonical) hash = (hash ^ ch) * 16777619u;
-            clip.categoryTint = static_cast<unsigned>(hash % std::size(categoryColors[0])) + 1;
+            clip.categoryTint = tints[canonical - categories_.begin()];
         }
         SyncCategoryFilter();
         SendMessageW(categoryInput_, CB_RESETCONTENT, 0, 0);
